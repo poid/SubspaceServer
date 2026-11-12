@@ -928,8 +928,9 @@ namespace SS.Bots
                 // Door:DoorMode — a fixed mode (0-255) means a closed door never opens, so nav must treat it
                 // as a wall rather than as somewhere to wait.
                 WorldState canonical = world.Canonical;
+                // DoorDelay is signed in the settings; a negative delay counts as 0, as in the physics' own door step.
                 ad.Nav.UpdateDoors(canonical.DoorOpenBitmask, canonical.LastDoorSwitchTick,
-                    canonical.GameSettings.arenas.DoorDelay, doorsCycle: canonical.GameSettings.arenas.DoorMode < 0);
+                    (uint)Math.Max((short)0, canonical.GameSettings.arenas.DoorDelay), doorsCycle: canonical.GameSettings.arenas.DoorMode < 0);
                 ad.Nav.PruneExpiredBricks(world.CurrentTick);
             }
 
