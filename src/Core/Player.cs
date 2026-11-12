@@ -821,6 +821,15 @@ namespace SS.Core
                 internal set { gameplayFlagVector[BitVector32Masks.GetMask(7)] = value; }
             }
 
+            /// <summary>
+            /// if the player is a VIP: trusted to run a non-standard client (see <see cref="ComponentInterfaces.IVipList"/>)
+            /// </summary>
+            public bool IsVip
+            {
+                get { return lifeCycleFlagVector[BitVector32Masks.GetMask(5)]; }
+                internal set { lifeCycleFlagVector[BitVector32Masks.GetMask(5)] = value; }
+            }
+
             internal void Initialize()
             {
                 lifeCycleFlagVector = new(0);

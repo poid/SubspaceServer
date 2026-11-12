@@ -297,8 +297,7 @@ namespace SS.Core.Modules
                             // send whoami packet so the clients leave the arena
                             if (player.IsStandard)
                             {
-                                S2C_WhoAmI whoAmI = new(player.ArenaSlot);
-                                _network?.SendToOne(player, ref whoAmI, NetSendFlags.Reliable);
+                                SendWhoAmI(player, arena);
                             }
                             else if (player.IsChat)
                             {
@@ -652,8 +651,7 @@ namespace SS.Core.Modules
             if (player.IsStandard)
             {
                 // send whoami packet
-                S2C_WhoAmI whoAmI = new(player.ArenaSlot);
-                _network?.SendToOne(player, ref whoAmI, NetSendFlags.Reliable);
+                SendWhoAmI(player, arena);
 
                 // send settings
                 IClientSettings? clientSettings = Broker.GetInterface<IClientSettings>();
@@ -1892,6 +1890,27 @@ namespace SS.Core.Modules
 
             // make sure that any work associated with the arena that is to run on the mainloop is complete
             _mainloop.WaitForMainWorkItemDrain();
+        }
+
+        /// <summary>
+        /// Sends the whoami packet (S2C 0x01). Continuum clients also get the arena name, which is empty for a public arena.
+        /// </summary>
+        private void SendWhoAmI(Player player, Arena arena)
+        {
+            S2C_WhoAmI whoAmI = new(player.ArenaSlot);
+            int length = S2C_WhoAmI.Length;
+
+            // Continuum keeps the name as the arena it is in. Without one (the 3-byte form) it keeps the name it last asked for,
+            // which is wrong when the server placed or moved the player elsewhere, so it is always sent.
+            // An empty name (4 bytes) means a public arena: the zone's "public" folder, and the only case in which Continuum
+            // saves and restores a ship. So a public arena's name ("0", "1", ...) is not sent, only an empty one.
+            if (player.Type == ClientType.Continuum)
+                length = whoAmI.SetArenaName(arena.IsPublic ? [] : arena.BaseName);
+
+            _network?.SendToOne(
+                player,
+                MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref whoAmI, 1))[..length],
+                NetSendFlags.Reliable);
         }
 
         private void LeaveArena(Player player)
