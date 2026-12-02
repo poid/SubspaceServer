@@ -42,19 +42,91 @@ namespace SS.Bots
         public static ShipTypes ToPhysicsShip(ShipType ship) => (ShipTypes)(byte)ship;
         public static WeaponTypes ToPhysicsWeapon(WeaponCodes code) => (WeaponTypes)(byte)code;
 
-        /// <summary>Builds the outbound position packet that describes a simulated ship.</summary>
-        public static C2S_PositionPacket ToPositionPacket(in ShipState s)
+        // Continuum's toggle bits that the sim does not report (ShipState.ReportToggles leaves them to the host).
+        private const byte FlashToggleBit = 0x10;
+        private const byte IdleToggleBit = 0x80;
+
+        /// <summary>
+        /// Builds the outbound position packet for a simulated ship from what the sim says Continuum's client would
+        /// have sent: the <c>Report*</c> snapshot the engine takes every tick after the ship's input (its keys), before
+        /// the tick's packets and movement.
+        /// </summary>
+        /// <param name="s">The ship, as of the tick whose snapshot is sent (for a weapon packet, the tick of the shot).</param>
+        /// <param name="weapon">True for a weapon packet: it carries <paramref name="weaponWord"/> and the ship's velocity.
+        /// Any other packet carries the lead velocity (the velocity plus ten ticks of the tick's thrust), as Continuum's does.</param>
+        /// <param name="weaponWord">The 16-bit weapon word the sim built for the shot (<c>EventKind.FireCommitted</c>).</param>
+        /// <param name="flash">Set the flash bit: the first packet since the ship warped or uncloaked.</param>
+        /// <param name="idle">Set bit 7: nothing about the ship's velocity or facing has changed since its last packet.</param>
+        public static C2S_PositionPacket ToPositionPacket(in ShipState s, bool weapon, ushort weaponWord, bool flash, bool idle)
         {
-            return new C2S_PositionPacket
+            Point velocity = weapon ? s.ReportVelocity : s.ReportLeadVelocity;
+            C2S_PositionPacket packet = new()
             {
-                Rotation = (sbyte)s.Rotation,
-                X = (short)(s.Coordinates1000.X / CoordScale),
-                Y = (short)(s.Coordinates1000.Y / CoordScale),
-                XSpeed = (short)(s.Velocity.X / VelocityScale),
-                YSpeed = (short)(s.Velocity.Y / VelocityScale),
-                Bounty = 0,                              // TODO: track and emit bounty from the sim
-                Status = PlayerPositionStatus.Inert,
-                Energy = (short)(s.Energy1000 / 1000),   // real sim energy (Energy1000 is energy * 1000)
+                Rotation = (sbyte)(s.ReportDirection / RotationToDirection),
+                X = (short)(s.ReportCoordinates1000.X / CoordScale),
+                Y = (short)(s.ReportCoordinates1000.Y / CoordScale),
+                XSpeed = (short)(velocity.X / VelocityScale),
+                YSpeed = (short)(velocity.Y / VelocityScale),
+                Bounty = unchecked((ushort)s.ReportBounty), // the low 16 bits, as Continuum sends it (a negative bounty included)
+                Status = (PlayerPositionStatus)(s.ReportToggles | (flash ? FlashToggleBit : 0) | (idle ? IdleToggleBit : 0)),
+                Energy = (short)Math.Clamp(s.ReportEnergy1000 / 1000, 0, short.MaxValue),
+            };
+
+            if (weapon)
+                packet.Weapon = ToWeaponData(weaponWord);
+
+            return packet;
+        }
+
+        /// <summary>
+        /// The extra position data (energy, timer and item counts) for the same snapshot as
+        /// <see cref="ToPositionPacket"/>, as Continuum's client builds it in the same call.
+        /// </summary>
+        public static ExtraPositionData ToExtraPositionData(in ShipState s)
+        {
+            uint items = s.ReportItems; // the ItemInfo word, already in the wire's layout
+            return new ExtraPositionData
+            {
+                Energy = (ushort)Math.Clamp(s.ReportEnergy1000 / 1000, 0, ushort.MaxValue),
+                Timer = (ushort)Math.Clamp(s.ReportTimer, 0, ushort.MaxValue),
+                Shields = (items & 0x1) != 0,
+                Super = (items & 0x2) != 0,
+                Bursts = (byte)((items >> 2) & 0xF),
+                Repels = (byte)((items >> 6) & 0xF),
+                Thors = (byte)((items >> 10) & 0xF),
+                Bricks = (byte)((items >> 14) & 0xF),
+                Decoys = (byte)((items >> 18) & 0xF),
+                Rockets = (byte)((items >> 22) & 0xF),
+                Portals = (byte)((items >> 26) & 0xF),
+            };
+        }
+
+        /// <summary>
+        /// The 16-bit weapon word a position packet carries, as the sim reads it: type bits 0-4, level bits 5-6,
+        /// bouncing shrapnel bit 7, shrapnel level bits 8-9, shrapnel count bits 10-14, alternate bit 15.
+        /// </summary>
+        public static ushort ToWeaponWord(in WeaponData weapon)
+        {
+            return (ushort)(
+                ((byte)weapon.Type & 0x1F)
+                | ((weapon.Level & 0x3) << 5)
+                | (weapon.ShrapBouncing ? 0x80 : 0)
+                | ((weapon.ShrapLevel & 0x3) << 8)
+                | ((weapon.Shrap & 0x1F) << 10)
+                | (weapon.Alternate ? 0x8000 : 0));
+        }
+
+        /// <summary>The reverse of <see cref="ToWeaponWord"/>.</summary>
+        public static WeaponData ToWeaponData(ushort word)
+        {
+            return new WeaponData
+            {
+                Type = (WeaponCodes)(word & 0x1F),
+                Level = (byte)((word >> 5) & 0x3),
+                ShrapBouncing = (word & 0x80) != 0,
+                ShrapLevel = (byte)((word >> 8) & 0x3),
+                Shrap = (byte)((word >> 10) & 0x1F),
+                Alternate = (word & 0x8000) != 0,
             };
         }
 
@@ -75,7 +147,7 @@ namespace SS.Bots
             };
         }
 
-        /// <summary>Authoritative position override, applied from every real client packet.</summary>
+        /// <summary>A real player's reported position, applied from every position packet it sends.</summary>
         public static PhysicsCommand ShipPositionCommand(int slot, uint tick, in C2S_PositionPacket pos)
         {
             return new PhysicsCommand
@@ -90,20 +162,19 @@ namespace SS.Bots
         }
 
         /// <summary>
-        /// Fires a real player's carried weapon in the sim. The engine spawns the projectile from the
-        /// command's OWN position/direction/velocity (mirroring a real C2S fire packet) — NOT from the
-        /// ship slot — so these must be filled from the same position packet that carried the fire, or the
-        /// bullet spawns at (0,0) pointing up and never hits anything.
+        /// A real player's shot, relayed from the position packet that carried it. The sim fires it exactly as
+        /// the packet describes — the packet's weapon word (type, level, shrapnel, alternate), from the packet's
+        /// position, facing and velocity — with none of the fire key's checks: the player's own client already
+        /// made those, and the server does not second-guess them.
         /// </summary>
-        public static PhysicsCommand WeaponFireCommand(int slot, uint tick, in C2S_PositionPacket pos)
+        public static PhysicsCommand RemoteWeaponFireCommand(int slot, uint tick, in C2S_PositionPacket pos)
         {
             return new PhysicsCommand
             {
                 Tick = tick,
-                Kind = CommandKind.WeaponFire,
+                Kind = CommandKind.RemoteWeaponFire,
                 ShipSlot = slot,
-                WeaponType = ToPhysicsWeapon(pos.Weapon.Type),
-                WeaponLevel = pos.Weapon.Level,
+                WeaponParameters = ToWeaponWord(in pos.Weapon),
                 Position = new Point(pos.X * CoordScale, pos.Y * CoordScale),
                 Direction = pos.Rotation * RotationToDirection,
                 Velocity = new Point(pos.XSpeed * VelocityScale, pos.YSpeed * VelocityScale),
@@ -111,13 +182,12 @@ namespace SS.Bots
         }
 
         /// <summary>
-        /// Fires a bot's decided weapon in the sim, spawning it from the bot's current simulated position,
-        /// facing, and velocity. Same requirement as the real-player overload: the engine reads the spawn
-        /// point/direction/velocity off the command, so they come from the firing ship's live state.
-        /// The weapon is already a physics-side <see cref="WeaponTypes"/> — the bot AI decides in QS terms,
-        /// so no conversion is needed (unlike the real-player packet overload, which maps WeaponCodes).
+        /// A bot pressing its fire key. The sim runs the key as Continuum's client would — the fire delay, energy,
+        /// safe-zone and other checks — and fires from the ship's own pose, with the level and shrapnel its upgrades
+        /// give. If the shot goes out, the sim reports it with <c>EventKind.FireCommitted</c>.
         /// </summary>
-        public static PhysicsCommand WeaponFireCommand(int slot, uint tick, WeaponTypes weapon, byte level, in ShipState firer)
+        /// <param name="weapon">The weapon key; <see cref="WeaponTypes.Repel"/> is the repel key.</param>
+        public static PhysicsCommand WeaponFireCommand(int slot, uint tick, WeaponTypes weapon)
         {
             return new PhysicsCommand
             {
@@ -125,10 +195,67 @@ namespace SS.Bots
                 Kind = CommandKind.WeaponFire,
                 ShipSlot = slot,
                 WeaponType = weapon,
-                WeaponLevel = level,
-                Position = firer.Coordinates1000,
-                Direction = firer.Rotation * RotationToDirection,
-                Velocity = firer.Velocity,
+            };
+        }
+
+        /// <summary>
+        /// The server's verdict that a ship changed frequency (and, with <paramref name="toSpectator"/>, went to
+        /// spectator). For a ship changing type as well, this goes first and <see cref="ShipTypeChangeCommand"/>
+        /// second, on the same tick.
+        /// </summary>
+        /// <param name="otherPlayer">True for a real player: the sim then applies only what Continuum applies to
+        /// ANOTHER player's ship (its weapons, frequency, flags and riders), since that player's own client does the
+        /// rest and reports where its ship went. False for a bot, whose client the sim is.</param>
+        public static PhysicsCommand ShipFrequencyChangeCommand(int slot, uint tick, short freq, bool otherPlayer, bool toSpectator)
+        {
+            return new PhysicsCommand
+            {
+                Tick = tick,
+                Kind = CommandKind.ShipFrequencyChange,
+                ShipSlot = slot,
+                Frequency = (ushort)freq,
+                WeaponAlternate = otherPlayer,
+                ShipType = toSpectator ? ShipTypes.SPECTATOR : default,
+            };
+        }
+
+        /// <summary>The server's verdict that a ship changed type. See <see cref="ShipFrequencyChangeCommand"/>.</summary>
+        public static PhysicsCommand ShipTypeChangeCommand(int slot, uint tick, ShipType ship, bool otherPlayer)
+        {
+            return new PhysicsCommand
+            {
+                Tick = tick,
+                Kind = CommandKind.ShipTypeChange,
+                ShipSlot = slot,
+                ShipType = ToPhysicsShip(ship),
+                WeaponAlternate = otherPlayer,
+            };
+        }
+
+        /// <summary>
+        /// The toggles a real player's position packet reports (stealth, cloak, X-radar, antiwarp, flash, safety,
+        /// UFO). The sim takes them as given, as Continuum does for another player.
+        /// </summary>
+        public static PhysicsCommand ShipToggleRelayCommand(int slot, uint tick, byte toggles)
+        {
+            return new PhysicsCommand
+            {
+                Tick = tick,
+                Kind = CommandKind.ShipToggleRelay,
+                ShipSlot = slot,
+                WeaponLevel = toggles, // ShipToggleRelay reads the toggles byte from here
+            };
+        }
+
+        /// <summary>The bounty a real player's position packet reports, taken as given (the sim ignores a negative one).</summary>
+        public static PhysicsCommand ShipBountyRelayCommand(int slot, uint tick, short bounty)
+        {
+            return new PhysicsCommand
+            {
+                Tick = tick,
+                Kind = CommandKind.ShipBountyRelay,
+                ShipSlot = slot,
+                WeaponLevel = bounty, // ShipBountyRelay reads the bounty from here
             };
         }
 
@@ -136,20 +263,18 @@ namespace SS.Bots
         private const int TileToCoord = 16 * CoordScale;
 
         /// <summary>
-        /// Teleports a simulated ship to a TILE coordinate and halts it, mirroring a server-initiated warp
-        /// (the <c>0x32</c> packet a real client would act on). Used to apply <c>?warpto</c> to a bot, whose
-        /// position is simulation-driven rather than client-reported.
+        /// The server's warp order (the <c>0x32</c> packet a real client acts on — <c>?warpto</c>), to a TILE
+        /// coordinate. Used for a bot, whose client the sim is. The sim warps the ship as Continuum's client does: to
+        /// that tile unless something blocks it there (then a random spot), stopped, with the warp flash.
         /// </summary>
-        public static PhysicsCommand ShipWarpCommand(int slot, uint tick, short tileX, short tileY, byte rotation)
+        public static PhysicsCommand ShipWarpCommand(int slot, uint tick, short tileX, short tileY)
         {
             return new PhysicsCommand
             {
                 Tick = tick,
-                Kind = CommandKind.ShipPositionUpdate,
+                Kind = CommandKind.ShipWarpTo,
                 ShipSlot = slot,
-                Rotation = rotation,
-                Position = new Point(tileX * TileToCoord, tileY * TileToCoord),
-                Velocity = default, // a warp stops the ship
+                Position = new Point(tileX, tileY), // ShipWarpTo reads tile coordinates, as on the wire
             };
         }
 
@@ -196,14 +321,18 @@ namespace SS.Bots
             };
         }
 
-        /// <summary>Removes a ship from the sim (bot despawn, or a real player leaving).</summary>
-        public static PhysicsCommand ShipRemoveCommand(int slot, uint tick)
+        /// <summary>Removes a ship from the sim.</summary>
+        /// <param name="byServer">True when the server took the ship out — a real player leaving the arena or put
+        /// in spectator. The sim then lets that tick's input run for the ship first, as Continuum handles the
+        /// server's packet after the frame's input. False for a bot the module removes itself.</param>
+        public static PhysicsCommand ShipRemoveCommand(int slot, uint tick, bool byServer = false)
         {
             return new PhysicsCommand
             {
                 Tick = tick,
                 Kind = CommandKind.ShipRemoval,
                 ShipSlot = slot,
+                WeaponAlternate = byServer,
             };
         }
 
@@ -223,8 +352,12 @@ namespace SS.Bots
             };
         }
 
-        /// <summary>Fires/kicks the ball a ship is carrying, with the given launch position and velocity.</summary>
-        public static PhysicsCommand BallFireCommand(int shipSlot, int ballSlot, uint tick, Point position1000, Point velocity, short freq)
+        /// <summary>
+        /// Throws the ball a ship is carrying. The sim throws it as Continuum does: from the ship's position, along
+        /// its facing, at the ship's velocity plus the <c>Soccer:BallSpeed</c> setting — so aim by facing the ship
+        /// first. The sim reports the throw with <c>EventKind.BallFired</c>.
+        /// </summary>
+        public static PhysicsCommand BallFireCommand(int shipSlot, int ballSlot, uint tick)
         {
             return new PhysicsCommand
             {
@@ -232,9 +365,6 @@ namespace SS.Bots
                 Kind = CommandKind.BallFire,
                 ShipSlot = shipSlot,
                 BallSlot = ballSlot,
-                Position = position1000,
-                Velocity = velocity,
-                Frequency = (ushort)freq,
             };
         }
 

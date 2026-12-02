@@ -107,6 +107,12 @@ namespace SS.Bots
         private LevelArray BuildLevel(Arena arena)
         {
             LevelArray level = new();
+
+            // The arena has a map even if it holds no tiles at all. Without this a tile-less map would count as "no
+            // map" in the sim (as Continuum before its map is in): weapons and balls fly off the edge, bricks are
+            // not laid.
+            level.MarkLoaded();
+
             for (int y = 0; y < MapTiles; y++)
             {
                 for (int x = 0; x < MapTiles; x++)

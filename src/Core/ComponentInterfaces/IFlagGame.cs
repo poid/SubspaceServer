@@ -187,6 +187,20 @@ namespace SS.Core.ComponentInterfaces
         short TransferFlagsForPlayerKill(Arena arena, Player killed, Player killer); // TODO: maybe move this to a different interface, only meant for the Game module to call.
 
         /// <summary>
+        /// Drops the flags a player is carrying, exactly as if its client had sent the drop-flags packet
+        /// (<see cref="Packets.Game.C2SPacketType.DropFlags"/>): every client is told, and the flags go wherever the
+        /// arena's flag rules put dropped flags.
+        /// </summary>
+        /// <remarks>
+        /// For a host that drives a player outside the client protocol (e.g. server-side bots), whose client would
+        /// otherwise be the one to ask — when its carry timer runs out, when it is hit in a safe zone, or when its
+        /// ship is reset.
+        /// </remarks>
+        /// <param name="player">The player whose flags to drop.</param>
+        /// <returns><see langword="true"/> if the player was carrying flags and they were dropped. Otherwise, <see langword="false"/>.</returns>
+        bool TryDropFlags(Player player);
+
+        /// <summary>
         /// Adds a flag to an arena.
         /// </summary>
         /// <param name="arena">The arena to add a flag to.</param>

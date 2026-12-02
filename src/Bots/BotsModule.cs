@@ -71,6 +71,7 @@ namespace SS.Bots
         private readonly IMapData _mapData;
         private readonly IClientSettings _clientSettings;
         private readonly IConfigManager _configManager;
+        private readonly IPlayerData _playerData;
 
         private IPhysicsWorldProvider _worldProvider = null!;
         private ArenaDataKey<ArenaData> _adKey;
@@ -149,9 +150,12 @@ namespace SS.Bots
         /// <summary>Ticks between "cannot keep up" warnings.</summary>
         private const uint OverloadWarnIntervalTicks = 1000;
 
-        /// <summary>Velocity² (Coordinates1000/tick, squared) below which a bot counts as "nearly stopped" for
+        /// <summary>Speed on each axis (Coordinates1000/tick) below which a bot counts as "nearly stopped" for
         /// the adaptive send back-off (mirrors Continuum sub_43C920's near-stationary check).</summary>
-        private const long NearlyStoppedSpeedSq = 500L * 500;
+        private const int NearlyStoppedSpeed = 500;
+
+        /// <summary>The most ticks a bot spends turning to line up a ball throw before it throws anyway.</summary>
+        private const uint MaxKickAlignTicks = 50;
 
         /// <summary>How far to inflate walls when building the nav grid. TODO: derive from ship radius.</summary>
         private const int ShipRadiusTiles = 1;
@@ -175,7 +179,8 @@ namespace SS.Bots
             IChat chat,
             IMapData mapData,
             IClientSettings clientSettings,
-            IConfigManager configManager)
+            IConfigManager configManager,
+            IPlayerData playerData)
         {
             _arenaManager = arenaManager ?? throw new ArgumentNullException(nameof(arenaManager));
             _fake = fake ?? throw new ArgumentNullException(nameof(fake));
@@ -188,6 +193,7 @@ namespace SS.Bots
             _mapData = mapData ?? throw new ArgumentNullException(nameof(mapData));
             _clientSettings = clientSettings ?? throw new ArgumentNullException(nameof(clientSettings));
             _configManager = configManager ?? throw new ArgumentNullException(nameof(configManager));
+            _playerData = playerData ?? throw new ArgumentNullException(nameof(playerData));
         }
 
         #region Module life-cycle
@@ -245,6 +251,9 @@ namespace SS.Bots
             BricksPlacedCallback.Register(arena, Callback_BricksPlaced);
             FlagGainCallback.Register(arena, Callback_FlagGain);
             FlagLostCallback.Register(arena, Callback_FlagLost);
+            KillCallback.Register(arena, Callback_Kill);
+            ShipFreqChangeCallback.Register(arena, Callback_ShipFreqChange);
+            PlayerActionCallback.Register(arena, Callback_PlayerAction);
             int pumpMs = (int)ad.PumpTicks * MsPerSimTick;
             _arenaTimer.SetTimer<Arena>(arena, ArenaTimer_Pump, pumpMs, pumpMs, arena, arena);
             return true;
@@ -441,6 +450,9 @@ namespace SS.Bots
             BricksPlacedCallback.Unregister(arena, Callback_BricksPlaced);
             FlagGainCallback.Unregister(arena, Callback_FlagGain);
             FlagLostCallback.Unregister(arena, Callback_FlagLost);
+            KillCallback.Unregister(arena, Callback_Kill);
+            ShipFreqChangeCallback.Unregister(arena, Callback_ShipFreqChange);
+            PlayerActionCallback.Unregister(arena, Callback_PlayerAction);
             _arenaLoop.WaitForArenaWorkItemDrain(arena);
 
             foreach (Bot bot in ad.Bots)
@@ -485,11 +497,12 @@ namespace SS.Bots
             ad.PositionInputs.Enqueue(new PositionInput(player, player.Ship, player.Freq, in positionPacket));
         }
 
-        // A server op issued ?warpto (any IGame.WarpTo) on a player. If it's one of our bots, apply the warp
-        // to its SIMULATED ship — the bot has no real client, so the 0x32 warp packet goes nowhere, and the
-        // sim is the authority for its position. Lets ops reposition / unstick a single bot with the standard
-        // command. Fires on the caller's (command/mainloop) thread, so the sim mutation is routed onto the
-        // arena's thread like ?spawnbot. Coordinates are TILE coords (matching the warp packet).
+        // A server op issued ?warpto (any IGame.WarpTo) on a player. If it's one of our bots, hand the warp to
+        // its SIMULATED ship — the bot has no real client, so the 0x32 warp packet goes nowhere, and the sim is
+        // its client. The sim warps it as Continuum's client would (a blocked tile falls back to a random spot)
+        // and flashes it (WarpFlash). Lets ops reposition / unstick a single bot with the standard command.
+        // Fires on the caller's (command/mainloop) thread, so the sim mutation is routed onto the arena's thread
+        // like ?spawnbot. Coordinates are TILE coords (matching the warp packet).
         private void Callback_WarpTo(Player player, short tileX, short tileY)
         {
             if (player.Type != ClientType.Fake)
@@ -510,9 +523,57 @@ namespace SS.Bots
                 if (bot is null)
                     return;
 
-                byte rotation = world.Canonical.Ships[bot.ShipSlot].Rotation;
-                world.EnqueueCommand(PhysicsAdapter.ShipWarpCommand(bot.ShipSlot, world.CurrentTick + 1, tileX, tileY, rotation));
+                world.EnqueueCommand(PhysicsAdapter.ShipWarpCommand(bot.ShipSlot, world.CurrentTick + 1, tileX, tileY));
             }, arena);
+        }
+
+        // The server has ruled on a death that a real player's client reported (its death packet): the kill packet
+        // has gone to every client. The sim gets the same ruling (PlayerDeath) — the killer's reward and flags, the
+        // death green, and the explosion if the sim had not seen that death itself. Fires wherever the server
+        // handles packets, so it only queues the ruling for the pump.
+        //
+        // A bot's death never comes through here: the sim decides those, and HandleDeath sends the kill packet
+        // and gives the sim its ruling in one place.
+        private void Callback_Kill(Arena arena, Player killer, Player killed, short bounty, short flagCount, short points, Prize green)
+        {
+            if (killed.Type == ClientType.Fake || !arena.TryGetExtraData(_adKey, out ArenaData? ad) || ad.World is null)
+                return;
+
+            // The kill packet carries the points before the flagger bonus, which the Game module adds after sending it
+            // (clients apply the bonus themselves, as does the sim). Undo it to get what the packet said.
+            short packetPoints = points;
+            if (points > 0 && killer.Packet.FlagsCarried > 0)
+            {
+                int multiplier = _configManager.GetInt(arena.Cfg!, "Flag", "FlaggerKillMultiplier", 0);
+                if (multiplier > 0)
+                    packetPoints = (short)(points / (1 + multiplier));
+            }
+
+            ad.KillVerdicts.Enqueue(new KillVerdict(killed.Id, killer.Id, packetPoints, flagCount, (sbyte)green, ServerTick.Now));
+        }
+
+        // The server changed a player's ship and/or freq (a request granted, a staff command, a balancer). The sim
+        // applies it as Continuum's clients do on the server's 0x0D / 0x1D packet. Only noted here (any thread);
+        // the pump works out what changed against what the sim has (DrainShipChanges).
+        private void Callback_ShipFreqChange(Player player, ShipType newShip, ShipType oldShip, short newFreq, short oldFreq)
+        {
+            Arena? arena = player.Arena;
+            if (arena is not null && arena.TryGetExtraData(_adKey, out ArenaData? ad) && ad.World is not null)
+                ad.ShipChanges.Enqueue(new ShipChange(player, newShip, newFreq, ServerTick.Now));
+        }
+
+        // A player entered or left the arena. The sim needs the arena's head count (SetArenaPlayerCount), and a
+        // leaving player's ship has to go. Only noted here (any thread); the pump does the rest.
+        private void Callback_PlayerAction(Player player, PlayerAction action, Arena? arena)
+        {
+            if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
+                return;
+
+            if (action == PlayerAction.EnterArena || action == PlayerAction.LeaveArena)
+                Volatile.Write(ref ad.RosterChanged, 1);
+
+            if (action == PlayerAction.LeaveArena && ad.World is not null)
+                ad.Departures.Enqueue(new Departure(player, ServerTick.Now));
         }
 
         // The server's brick module has placed brick(s) — a real player's, or a staff command's. The sim has
@@ -606,9 +667,13 @@ namespace SS.Bots
             // anything reads the world this pump. Doing this EVERY pump (not every 100 ms) is what keeps the
             // rollback staleness ≈ the pump interval.
             SyncSeeds(ad, arena, world, now);
-            DrainPositionInputs(ad, world, now);
+            DrainPositionInputs(ad, arena, world, now);
+            DrainShipChanges(ad, arena, world, now);
+            DrainDepartures(ad, world, now);
+            DrainKillVerdicts(ad, world, now);
             DrainBrickInputs(ad, arena, world, now);
             DrainFlagChanges(ad, world);
+            SyncArenaPlayerCount(ad, arena, world);
 
             // Ball (Mode 3): the SERVER owns ownership; the sim only PREDICTS. Reconcile the sim to the
             // server's authoritative ball each pump (seeds it, and corrects last pump's misprediction).
@@ -643,7 +708,23 @@ namespace SS.Bots
                         continue; // don't steer or fire a corpse (fixes phantom rapid-fire after death)
 
                     BotDecision d = bot.Decision;
-                    world.SteerShip(new ID(bot.Player.Id), cmdTick, d.Rotation, d.ThrustOn, d.AfterburnerOn);
+
+                    // A fresh decision to kick replaces (or cancels) the one being lined up.
+                    if (bot.NewDecisionPending && sub == 0)
+                    {
+                        bot.KickPending = d.BallAction == BallIntent.Fire;
+                        bot.KickTarget = d.BallTarget;
+                        bot.KickDeadline = cmdTick + MaxKickAlignTicks;
+                    }
+
+                    // A throw leaves along the ship's facing, so a bot lining up a kick turns to the facing that sends
+                    // the ball at its target, and throws once it is there (TryBotKick). Until then that facing
+                    // overrides the decision's.
+                    byte steerRotation = d.Rotation;
+                    if (bot.KickPending)
+                        steerRotation = TryBotKick(ad, world, bot, cmdTick, steerRotation);
+
+                    world.SteerShip(new ID(bot.Player.Id), cmdTick, steerRotation, d.ThrustOn, d.AfterburnerOn);
 
                     // Reverse thrust (brake): SteerShip only does forward thrust, so issue a ThrustOnly with
                     // ThrustReverse ourselves. It turns toward d.Rotation (via SteerShip) while decelerating.
@@ -657,48 +738,42 @@ namespace SS.Bots
                             AfterburnerOn = d.AfterburnerOn,
                         });
 
-                    // One-shot per decision (fire + ball-kick), on the FIRST pump tick after a new Think — NOT
-                    // every tick (the engine's fire delay still governs the real cadence). Spawn the weapon from
-                    // the bot's live sim state and CAPTURE that exact spawn state + fire tick, so the weapon
-                    // packet we send carries it verbatim — a client re-simulating from the packet must spawn the
-                    // weapon at the identical point/heading/velocity, or its sim diverges from ours. Every weapon.
+                    // The fire key, once per decision, on the FIRST pump tick after a new Think — NOT every tick
+                    // (the engine's fire delay still governs the real cadence). The sim runs the key as the bot's
+                    // client would; if the shot goes out it says so (FireCommitted), and CaptureBotFires records
+                    // what the weapon packet has to carry.
                     if (bot.NewDecisionPending && sub == 0)
                     {
                         if (d.Fire != WeaponTypes.None)
-                        {
-                            ref readonly ShipState fireState = ref world.Canonical.Ships[bot.ShipSlot];
-                            bot.FireShip = fireState;
-                            bot.FireTick = cmdTick;
-                            world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, d.Fire, d.FireLevel, in fireState));
-                        }
-                        if (d.BallAction == BallIntent.Fire && ad.SimBallSlot >= 0)
-                            TryBotKick(ad, world, bot, cmdTick, d.BallTarget);
+                            world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, d.Fire));
                         bot.NewDecisionPending = false;
                     }
                 }
+
+                int eventsBefore = ad.EventCollector?.Events.Count ?? 0;
                 long beforeTick = Stopwatch.GetTimestamp();
                 world.Tick(1);
                 ad.SplitSim += Stopwatch.GetTimestamp() - beforeTick;
 
-                // Keep the server (authoritative) and sim (predictor) agreeing on ball ownership each tick:
-                // request the pickup/shot the sim predicts, then reconcile the sim to the server's ruling.
-                SyncBallOwnership(ad, arena, world);
+                // A bot's shot has to be advertised with the ship as it was on the tick of the shot, which only
+                // this tick's snapshot still holds — so look at this tick's fires now, before the next tick.
+                CaptureBotFires(ad, world, eventsBefore);
             }
             ad.TickDebt -= steps; // what is left (normally 0) is how far the sim still trails the wall clock
             ad.StepsSum += steps;
 
-            // Resolve combat + ball events from the physics event stream (accumulated across this pump's ticks).
-            // Sets each firing bot's weapon-visual (FiredThisTick + LastFiredType/Level), deaths, goals, rebuild count.
+            // Resolve the physics event stream (accumulated across this pump's ticks): deaths, the bots' ball catches
+            // and throws, flag drops and goals, rebuild count.
             ProcessEvents(ad, arena, world);
 
             // Final reconcile: pull in any server ball change since the ticks so the sim ends matching truth.
             ReconcileBallToSim(ad, arena, world);
 
             // ---- Position SEND: per-bot ADAPTIVE rate, mirroring Continuum's own position-send logic
-            //      (decompile sub_43C920). A fire goes out IMMEDIATELY (once) from its exact fire-time spawn
-            //      state; otherwise a bot sends at the base rate (Bots:SendInterval) while moving/turning, and
-            //      backs off to 2x when holding position and 4x when nearly stopped — so bots look as responsive
-            //      and as bandwidth-cheap as a real client. ----
+            //      (decompile sub_43C920). A fire goes out IMMEDIATELY (once) with the ship as it was on the tick
+            //      of the shot; otherwise a bot sends at the base rate (Bots:SendInterval) while its velocity or
+            //      facing changes, and backs off to 2x when they hold and 4x when nearly stopped — so bots look as
+            //      responsive and as bandwidth-cheap as a real client. ----
             foreach (Bot bot in ad.Bots)
             {
                 if (bot.FiredThisTick)
@@ -712,21 +787,27 @@ namespace SS.Bots
                     continue; // a corpse neither moves nor needs updates (it'll re-enter on respawn)
 
                 ref readonly ShipState ship = ref world.Canonical.Ships[bot.ShipSlot];
-                bool moved = ship.Coordinates1000.X != bot.LastSentPos.X
-                          || ship.Coordinates1000.Y != bot.LastSentPos.Y
-                          || ship.Rotation != bot.LastSentRot;
+                if (ship.ReportTick == 0)
+                    continue; // not through a tick yet: nothing to report
+
+                bool moved = !bot.HasSent
+                          || ship.ReportVelocity.X != bot.LastSentVelocity.X
+                          || ship.ReportVelocity.Y != bot.LastSentVelocity.Y
+                          || ship.ReportDirection != bot.LastSentDirection;
 
                 uint delay = ad.SendTicks; // base: moving/turning
                 if (!moved)
                 {
-                    delay *= 2; // holding position/heading
-                    long speedSq = (long)ship.Velocity.X * ship.Velocity.X + (long)ship.Velocity.Y * ship.Velocity.Y;
-                    if (speedSq < NearlyStoppedSpeedSq)
+                    delay *= 2; // holding velocity/heading
+                    if (Math.Abs(ship.ReportVelocity.X) < NearlyStoppedSpeed && Math.Abs(ship.ReportVelocity.Y) < NearlyStoppedSpeed)
                         delay *= 2; // nearly stopped → back off further (sub_43C920 does the same 2x/2x)
                 }
 
-                // A warp is sent at once, like a fire: the bot is suddenly somewhere else.
-                if (bot.WarpFlashPending || world.CurrentTick - bot.LastSentTick >= delay)
+                // Sent at once, as Continuum's client does: a warp or uncloak (the flash has to go out — the bot is
+                // suddenly somewhere else), or a change of thrust.
+                bool flashOwed = ship.ReportFlashTick != 0 && ship.ReportFlashTick != bot.LastSentFlashTick;
+                bool thrustChanged = ship.ThrustChangedTick != bot.LastSentThrustChangeTick;
+                if (flashOwed || thrustChanged || world.CurrentTick - bot.LastSentTick >= delay)
                     SendBot(ad, bot, world, weapon: false);
             }
 
@@ -743,6 +824,11 @@ namespace SS.Bots
             if (world.CurrentTick - ad.LastHealthTick >= 100)
             {
                 ad.LastHealthTick = world.CurrentTick;
+
+                // Once a second is soon enough to notice that the arena's settings were changed (?setsettings, a
+                // config reload): players get the new settings sent to them, and the sim has to switch with them.
+                SyncSettings(ad, arena, world);
+
                 ad.RefusedLastSecond = ad.RefusedCommands;
                 if (ad.RefusedCommands > 0)
                 {
@@ -943,11 +1029,10 @@ namespace SS.Bots
             {
                 // The bot's carried-flag count reaches the sim as a COMMAND when the server's flag game says
                 // it changed (Callback_FlagGain / Callback_FlagLost → DrainFlagChanges). This is only the
-                // safety net behind that: the sim also clears the count on its own — when the ship dies, and
-                // when its own carry timer runs out — and the server's flag game does not always follow (no
-                // client ever sends a bot's "dropped my flags" packet). So if the two have drifted apart, say
-                // so again — through the command stream, never by writing the lane directly: a direct write
-                // exists in one lane only and the next rollback rebuild throws it away.
+                // safety net behind that: the sim also changes the count itself when it applies a death ruling
+                // (PlayerDeath), and a command can be refused when the sim's command buffer is full. So if the
+                // two have drifted apart, say so again — through the command stream, never by writing the lane
+                // directly: a direct write exists in one lane only and the next rollback rebuild throws it away.
                 // TODO(threading): ICarryFlagGame (CarryFlags.cs) has no OnArenaThread assertion, unlike IBalls,
                 // so calling it from this arena-thread pump is not yet verified thread-safe. It is null (skipped)
                 // in the combat/ball arenas used for testing; verify before running bots in a carry-flag arena.
@@ -983,10 +1068,11 @@ namespace SS.Bots
         }
 
         // Broadcasts one bot through the server's normal position path (relayed to / extrapolated by clients
-        // exactly like a real player). When weapon=true, sends the pending weapon from its EXACT fire-time spawn
-        // state (position/facing/velocity) so a client re-simulating from the packet stays deterministic, with
-        // the fire tick backdated into Time (→ C2SLatency, so a traveling weapon fast-forwards to our sim).
-        // Otherwise sends the bot's current position. Runs on the arena thread.
+        // exactly like a real player), built the way Continuum's client builds its packet: from the sim's
+        // snapshot of the ship taken after its input each tick (ShipState.Report*). When weapon=true, sends the
+        // pending shot with the ship as it was on the tick of the shot and the weapon word the sim built for it,
+        // with the packet's Time backdated to that tick (→ C2SLatency, so a traveling weapon fast-forwards to our
+        // sim). Otherwise sends the last tick's snapshot. Runs on the arena thread.
         private void SendBot(ArenaData ad, Bot bot, ReplayController world, bool weapon)
         {
             // The sim's current tick is "now" less whatever the sim still owes the wall clock (normally 0).
@@ -994,38 +1080,67 @@ namespace SS.Bots
             // actually describes.
             ServerTick simNow = ServerTick.Now - (uint)Math.Max(0, ad.TickDebt);
 
-            C2S_PositionPacket pos;
-            if (weapon)
-            {
-                pos = PhysicsAdapter.ToPositionPacket(in bot.FireShip);
-                pos.Weapon.Type = bot.LastFiredType;
-                pos.Weapon.Level = bot.LastFiredLevel;
-                uint age = world.CurrentTick > bot.FireTick ? world.CurrentTick - bot.FireTick : 0u;
-                pos.Time = simNow - age;
-                // The weapon packet conveys the FIRE-TIME position, so that's what the client now has.
-                bot.LastSentPos = bot.FireShip.Coordinates1000;
-                bot.LastSentRot = bot.FireShip.Rotation;
-            }
-            else
-            {
-                ref readonly ShipState ship = ref world.Canonical.Ships[bot.ShipSlot];
-                pos = PhysicsAdapter.ToPositionPacket(in ship);
-                pos.Time = simNow;
-                bot.LastSentPos = ship.Coordinates1000;
-                bot.LastSentRot = ship.Rotation;
+            ref readonly ShipState ship = ref (weapon ? ref bot.FireShip : ref world.Canonical.Ships[bot.ShipSlot]);
 
-                // The sim warped this ship since its last position went out. A real client says so with the
-                // flash bit on its next position packet — which is also what makes the server relay that
-                // packet to everyone, so nobody is left watching the bot where it used to be.
-                if (bot.WarpFlashPending)
-                {
-                    pos.Status |= PlayerPositionStatus.Flash;
-                    bot.WarpFlashPending = false;
-                }
-            }
+            // Bit 7 says nothing about the ship's velocity or facing has changed since its last packet (and is always
+            // set for a ship riding a turret) — the same test that backs the send rate off.
+            bool idle = ship.ReportAttached
+                || (bot.HasSent
+                    && ship.ReportVelocity.X == bot.LastSentVelocity.X
+                    && ship.ReportVelocity.Y == bot.LastSentVelocity.Y
+                    && ship.ReportDirection == bot.LastSentDirection);
+
+            // The flash bit is one-shot: in the first packet after the ship warped or uncloaked. It is also what makes
+            // the server relay that packet to everyone, so nobody is left watching the bot where it used to be.
+            bool flash = ship.ReportFlashTick != 0 && ship.ReportFlashTick != bot.LastSentFlashTick;
+
+            C2S_PositionPacket pos = PhysicsAdapter.ToPositionPacket(in ship, weapon, bot.FireWord, flash, idle);
+            uint reportTick = weapon ? bot.FireTick : ship.ReportTick;
+            uint age = world.CurrentTick > reportTick ? world.CurrentTick - reportTick : 0u;
+            pos.Time = simNow - age;
+
+            bot.HasSent = true;
+            bot.LastSentVelocity = ship.ReportVelocity;
+            bot.LastSentDirection = ship.ReportDirection;
+            bot.LastSentFlashTick = ship.ReportFlashTick;
+            bot.LastSentThrustChangeTick = world.Canonical.Ships[bot.ShipSlot].ThrustChangedTick;
             bot.LastSentTick = world.CurrentTick;
+
+            ExtraPositionData extra = PhysicsAdapter.ToExtraPositionData(in ship);
             pos.SetChecksum();
-            _game.FakePosition(bot.Player, ref pos);
+            _game.FakePosition(bot.Player, ref pos, ref extra);
+        }
+
+        // Looks at the events of the tick just run for shots fired by bots (FireCommitted: the bot's fire key
+        // went through). The weapon packet has to describe the ship as it was on that tick — what Continuum's
+        // client would have sent then — and only this tick's snapshot still has that, so it is copied now. The
+        // packet itself goes out at the end of the pump. Runs on the arena thread, inside the pump.
+        private static void CaptureBotFires(ArenaData ad, ReplayController world, int firstEvent)
+        {
+            PhysicsEventCollector? collector = ad.EventCollector;
+            if (collector is null)
+                return;
+
+            List<EventSink.Entry> events = collector.Events;
+            for (int i = firstEvent; i < events.Count; i++)
+            {
+                EventSink.Entry e = events[i];
+                if (e.Kind != EventKind.FireCommitted)
+                    continue;
+
+                Bot? shooter = FindBot(ad, e.PrimaryId.Int);
+                if (shooter is null)
+                    continue;
+
+                ref readonly ShipState ship = ref world.Canonical.Ships[shooter.ShipSlot];
+                if (ship.ReportAttachTick != 0)
+                    continue; // Continuum sends nothing on the tick it attaches, and never advertises a shot fired then
+
+                shooter.FireShip = ship;
+                shooter.FireWord = (ushort)e.IntA;
+                shooter.FireTick = e.Tick;
+                shooter.FiredThisTick = true;
+            }
         }
 
         // OPS/DIAG: dumps the real-player packet-staleness distribution (how late arriving packets were) as a
@@ -1208,7 +1323,7 @@ namespace SS.Bots
         // Drains the mainloop's position feed into the sim. Runs on the arena thread (inside the pump), so
         // it is the correct place for the GetOrAllocateShipSlot / EnqueueCommand that touch the world; the
         // callback that produced these entries cannot do that from its own (possibly different) thread.
-        private void DrainPositionInputs(ArenaData ad, ReplayController world, ServerTick now)
+        private void DrainPositionInputs(ArenaData ad, Arena arena, ReplayController world, ServerTick now)
         {
             uint simNow = world.CurrentTick;
 
@@ -1252,30 +1367,274 @@ namespace SS.Bots
                     target = oldestTick; // older than the deepest lane — best-effort rewind to the horizon
                 uint tick = (uint)target;
 
-                int externalId = input.Player.Id;
+                // A packet still queued from before the player went to spectator or left. Its ship is gone from the
+                // sim (DrainShipChanges / DrainDepartures), and this must not bring it back.
+                Player player = input.Player;
+                if (player.Ship == ShipType.Spec || player.Arena != arena)
+                    continue;
+
+                int externalId = player.Id;
                 int slot = world.GetOrAllocateShipSlot(new ID(externalId));
+                if (slot <= 0)
+                {
+                    // Every ship slot in the sim is taken; this player is not simulated (bots cannot see or hit them).
+                    if (!ad.WarnedShipsFull)
+                    {
+                        ad.WarnedShipsFull = true;
+                        _logManager.LogA(LogLevel.Warn, nameof(BotsModule), arena,
+                            $"The bot sim has no ship slot left for {player.Name}; bots will not see that player.");
+                    }
+                    continue;
+                }
 
                 if (ad.AddedShipIds.Add(externalId))
                 {
                     world.EnqueueCommand(PhysicsAdapter.ShipAddCommand(slot, tick, externalId, input.Ship, input.Freq, in input.Packet));
-                    ad.PlayerById[externalId] = input.Player;
+                    ad.PlayerById[externalId] = player;
+                    ad.RealPlayers[externalId] = new RealPlayerState { Ship = input.Ship, Freq = input.Freq, LastToggles = -1, LastBounty = -1 };
                 }
 
-                // Authoritative position override from the real client.
+                // Where the player's client says its ship is.
                 world.EnqueueCommand(PhysicsAdapter.ShipPositionCommand(slot, tick, in input.Packet));
 
-                // Feed their weapon fire so the engine can resolve hits on bots (physics owns damage). The
-                // engine spawns the projectile from the command's position/rotation/velocity, so pass the
-                // whole packet — those fields describe where the shot originated.
+                // The toggles and bounty the packet reports, which the sim takes as given for another player's ship
+                // (its own simulation of them would drift: they change on the player's own client). Only when they
+                // change, to keep the command count down. Bit 7 (idle) is not one the sim reads.
+                if (ad.RealPlayers.TryGetValue(externalId, out RealPlayerState state))
+                {
+                    byte toggles = (byte)((byte)input.Packet.Status & 0x7F);
+                    short bounty = unchecked((short)input.Packet.Bounty);
+                    if (toggles != state.LastToggles)
+                    {
+                        world.EnqueueCommand(PhysicsAdapter.ShipToggleRelayCommand(slot, tick, toggles));
+                        state.LastToggles = toggles;
+                    }
+                    if (bounty != state.LastBounty)
+                    {
+                        world.EnqueueCommand(PhysicsAdapter.ShipBountyRelayCommand(slot, tick, bounty));
+                        state.LastBounty = bounty;
+                    }
+                    ad.RealPlayers[externalId] = state;
+                }
+
+                // Their shot, exactly as the packet describes it, so the engine can resolve hits on bots (physics
+                // owns damage). The player's own client already ran the fire key's checks.
                 if (input.Packet.Weapon.Type != WeaponCodes.Null)
-                    world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(slot, tick, in input.Packet));
+                    world.EnqueueCommand(PhysicsAdapter.RemoteWeaponFireCommand(slot, tick, in input.Packet));
             }
         }
 
-        // Physics is authoritative for weapons/damage: translate its combat events into server actions.
-        // PlayerDied now carries the killer in SecondaryId (all sources: bullets, bombs, shrap, collisions),
-        // so attribution is a direct lookup. WeaponFired tells us the exact weapon the sim spawned, which we
-        // mirror to clients as the visual.
+        // Applies the ship and freq changes the server made since the last pump (Callback_ShipFreqChange), as the
+        // server's 0x0D / 0x1D packet is applied by Continuum's clients. Each is stamped at the sim tick of the
+        // moment it was made — like a real player's packets — so it lands in the right place among them. A ship the
+        // sim does not have yet needs nothing: it is added, as what it is now, when it first reports a position.
+        // Runs on the arena thread (inside the pump).
+        private void DrainShipChanges(ArenaData ad, Arena arena, ReplayController world, ServerTick now)
+        {
+            while (ad.ShipChanges.TryDequeue(out ShipChange change))
+            {
+                Player player = change.Player;
+                int id = player.Id;
+                uint tick = SimTickOf(ad, world, now, change.Time);
+
+                Bot? bot = FindBot(ad, id);
+                if (bot is not null)
+                {
+                    // The sim is this bot's client, so it gets the full treatment a client gives its own ship (reset,
+                    // warp, energy). A change it already has — the ship and freq it was spawned with — is no change.
+                    if (change.Ship == bot.SimShip && change.Freq == bot.SimFreq)
+                        continue;
+
+                    if (change.Ship == ShipType.Spec)
+                    {
+                        // Nothing drives a bot in spectator mode; it goes, as if ?killbots had picked it.
+                        _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena, $"Bot {player.Name} was put in spectator mode; removing it.");
+                        RemoveBot(ad, bot, endFake: true);
+                        continue;
+                    }
+
+                    world.EnqueueCommand(PhysicsAdapter.ShipFrequencyChangeCommand(bot.ShipSlot, tick, change.Freq, otherPlayer: false, toSpectator: false));
+                    if (change.Ship != bot.SimShip)
+                        world.EnqueueCommand(PhysicsAdapter.ShipTypeChangeCommand(bot.ShipSlot, tick, change.Ship, otherPlayer: false));
+                    bot.SimShip = change.Ship;
+                    bot.SimFreq = change.Freq;
+                    continue;
+                }
+
+                if (!ad.RealPlayers.TryGetValue(id, out RealPlayerState state))
+                    continue; // not in the sim: it gets the current ship and freq when it is added
+
+                if (change.Ship == state.Ship && change.Freq == state.Freq)
+                    continue;
+
+                int slot = world.TryGetShipSlot(new ID(id));
+                if (slot <= 0)
+                    continue;
+
+                if (change.Ship == ShipType.Spec)
+                {
+                    // To spectator: the frequency change with the spectator ship, then the ship leaves the sim. The
+                    // slot is kept for the player's return — its next ship is added again when it reports a position.
+                    world.EnqueueCommand(PhysicsAdapter.ShipFrequencyChangeCommand(slot, tick, change.Freq, otherPlayer: true, toSpectator: true));
+                    world.EnqueueCommand(PhysicsAdapter.ShipRemoveCommand(slot, tick, byServer: true));
+                    ad.AddedShipIds.Remove(id);
+                    ad.RealPlayers.Remove(id);
+                    continue;
+                }
+
+                // A ship change is always both halves (the server's 0x1D carries the freq too), freq first; a freq
+                // change alone is the first half. The sim leaves the rest to the player's own client, whose next
+                // position packet says where its ship went.
+                world.EnqueueCommand(PhysicsAdapter.ShipFrequencyChangeCommand(slot, tick, change.Freq, otherPlayer: true, toSpectator: false));
+                if (change.Ship != state.Ship)
+                    world.EnqueueCommand(PhysicsAdapter.ShipTypeChangeCommand(slot, tick, change.Ship, otherPlayer: true));
+
+                state.Ship = change.Ship;
+                state.Freq = change.Freq;
+                ad.RealPlayers[id] = state;
+            }
+        }
+
+        // Takes the ships of players who left the arena out of the sim. Runs on the arena thread (inside the pump).
+        private void DrainDepartures(ArenaData ad, ReplayController world, ServerTick now)
+        {
+            while (ad.Departures.TryDequeue(out Departure departure))
+            {
+                int id = departure.Player.Id;
+
+                Bot? bot = FindBot(ad, id);
+                if (bot is not null)
+                {
+                    // A bot that left by some other way than the module removing it (a staff kick, say).
+                    RemoveBot(ad, bot, endFake: false);
+                    continue;
+                }
+
+                if (!ad.AddedShipIds.Remove(id))
+                {
+                    ad.RealPlayers.Remove(id);
+                    continue; // no ship in the sim (a spectator, or already gone)
+                }
+
+                int slot = world.TryGetShipSlot(new ID(id));
+                if (slot > 0)
+                {
+                    world.EnqueueCommand(PhysicsAdapter.ShipRemoveCommand(slot, SimTickOf(ad, world, now, departure.Time), byServer: true));
+                    world.ReleaseShipSlot(new ID(id)); // held for one more horizon, for its late packets
+                }
+                ad.RealPlayers.Remove(id);
+                ad.PlayerById.Remove(id);
+            }
+        }
+
+        // Gives the sim the server's ruling on each death a real player's client reported (Callback_Kill), at the
+        // sim tick the ruling was made. Runs on the arena thread (inside the pump).
+        private void DrainKillVerdicts(ArenaData ad, ReplayController world, ServerTick now)
+        {
+            while (ad.KillVerdicts.TryDequeue(out KillVerdict verdict))
+            {
+                // A player with no ship in the sim is named as no player at all, so that side of the ruling is
+                // skipped (an unknown id would otherwise be looked up as slot 0).
+                world.PlayerDeath(SimShipId(world, verdict.KilledId), SimShipId(world, verdict.KillerId), verdict.Points,
+                    verdict.FlagCount, verdict.Green, SimTickOf(ad, world, now, verdict.Time));
+            }
+        }
+
+        // The sim's ID for a player, or ID.InvalidID when the sim holds no ship for it.
+        private static ID SimShipId(ReplayController world, int playerId)
+        {
+            ID id = new(playerId);
+            return world.TryGetShipSlot(id) > 0 ? id : ID.InvalidID;
+        }
+
+        // Tells the sim how many players are in the arena — everyone, spectators and bots included — whenever that
+        // changes. Continuum sizes the periodic greens and the random warp area from that count, and the sim holds
+        // ships for players in ships only. Runs on the arena thread (inside the pump).
+        private void SyncArenaPlayerCount(ArenaData ad, Arena arena, ReplayController world)
+        {
+            if (Interlocked.Exchange(ref ad.RosterChanged, 0) == 0)
+                return;
+
+            int count = 0;
+            _playerData.Lock();
+            try
+            {
+                foreach (Player player in _playerData.Players)
+                {
+                    if (player.Arena == arena && player.Status == PlayerState.Playing)
+                        count++;
+                }
+            }
+            finally
+            {
+                _playerData.Unlock();
+            }
+
+            if (count == ad.SentPlayerCount)
+                return;
+
+            if (world.SetArenaPlayerCount(count, world.CurrentTick + 1))
+                ad.SentPlayerCount = count;
+            else
+                Volatile.Write(ref ad.RosterChanged, 1); // refused (command buffer full): try again next pump
+        }
+
+        // Hands the sim the arena's settings again when they have changed since it was given them (a mid-game
+        // settings change: clients are sent the new settings, and the sim switches with them at the same moment).
+        // Runs on the arena thread, once a second.
+        private void SyncSettings(ArenaData ad, Arena arena, ReplayController world)
+        {
+            byte[]? applied = ad.AppliedSettings;
+            if (applied is null)
+                return;
+
+            Span<byte> current = stackalloc byte[applied.Length];
+            if (_clientSettings.GetClientSettingsData(arena, current) != applied.Length
+                || current.SequenceEqual(applied))
+            {
+                return;
+            }
+
+            // An arena that does not send players the changed settings leaves them on the old ones; so does the sim.
+            if (!_configManager.GetBool(arena.Cfg!, "Misc", "SendUpdatedSettings", true))
+                return;
+
+            GameSettings settings;
+            try
+            {
+                settings = new GameSettings(current);
+            }
+            catch (ArgumentException ex)
+            {
+                _logManager.LogA(LogLevel.Error, nameof(BotsModule), arena, $"Could not read the arena's changed settings for the bot sim ({ex.Message}).");
+                current.CopyTo(applied); // do not retry the same bytes every second
+                return;
+            }
+
+            if (world.ChangeSettings(in settings, world.CurrentTick + 1))
+            {
+                current.CopyTo(applied);
+                _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena, "The arena's settings changed; the bot sim now uses the new ones.");
+            }
+        }
+
+        // The sim tick that the wall-clock moment `when` corresponds to — the same mapping as real players'
+        // packets (see DrainPositionInputs): `now` is sim tick CurrentTick + TickDebt. Never older than the
+        // deepest rollback lane can still take, and never in the past for a moment that has not been simulated yet.
+        private static uint SimTickOf(ArenaData ad, ReplayController world, ServerTick now, ServerTick when)
+        {
+            int age = Math.Max(0, now - when);
+            long tick = (long)world.CurrentTick + ad.TickDebt - age;
+            long oldestTick = (long)world.CurrentTick - world.MaxDelay + 1;
+            return (uint)Math.Max(tick, Math.Max(oldestTick, 1));
+        }
+
+        // Physics is authoritative for weapons/damage: translate its events into server actions. The sim plays
+        // every ship as its own client would, so for a bot its events include the requests and reports that
+        // client would send the server — a death (PlayerDied), a ball catch (BallPickedUp) or throw (BallFired),
+        // a flag drop (FlagDropRequested), a goal — which are made here on the bot's behalf. The same events for a
+        // real player are ignored: that player's own client sends them. (A bot's shots are picked up tick by tick
+        // in CaptureBotFires.)
         private void ProcessEvents(ArenaData ad, Arena arena, ReplayController world)
         {
             PhysicsEventCollector? collector = ad.EventCollector;
@@ -1288,48 +1647,56 @@ namespace SS.Bots
             {
                 switch (e.Kind)
                 {
-                    case EventKind.WeaponFired:
-                        // Remember what the sim actually spawned so the visual matches (type + level,
-                        // post-promotion/upgrade/flagger-boost). PrimaryId is the firer.
-                        Bot? shooter = FindBot(ad, e.PrimaryId.Int);
-                        if (shooter is not null)
-                        {
-                            shooter.FiredThisTick = true;
-                            shooter.LastFiredType = (WeaponCodes)e.IntA;
-                            shooter.LastFiredLevel = (byte)e.IntB;
-                        }
-                        break;
-
-                    case EventKind.RepelFired:
-                        // A repel has no projectile: the engine applies the shove as an instant side effect
-                        // and announces it with RepelFired, NOT WeaponFired. Mirror it to the visual here or
-                        // Continuum renders the push with no repel burst. PrimaryId is the firer; the repel
-                        // weapon field carries no level. (See RepelFunctions.Apply / EventKind.RepelFired.)
-                        Bot? repeller = FindBot(ad, e.PrimaryId.Int);
-                        if (repeller is not null)
-                        {
-                            repeller.FiredThisTick = true;
-                            repeller.LastFiredType = WeaponCodes.Repel;
-                            repeller.LastFiredLevel = 0;
-                        }
-                        break;
-
                     case EventKind.PlayerDied:
-                        HandleDeath(ad, arena, e.PrimaryId.Int, e.SecondaryId.Int);
+                        // The dying client's death report (IntC = the bounty it died with). Delivered once per death,
+                        // including one a rollback turned up after the fact.
+                        HandleDeath(ad, arena, world, e.PrimaryId.Int, e.SecondaryId.Int);
                         break;
 
                     case EventKind.WarpFlash:
                         // The sim put a ship somewhere else in one step: a door closed on it (or a brick was
-                        // laid on it) and it was thrown to a random spot, or it respawned, or took a wormhole.
-                        // For a bot, the route it was following starts from where it no longer is — drop it,
-                        // so the next Think plans from where it is — and its next position packet has to say
-                        // it warped (SendBot), as a real client's would.
-                        Bot? warped = FindBot(ad, e.PrimaryId.Int);
-                        if (warped is not null)
+                        // laid on it) and it was thrown to a random spot, or it respawned, or took a wormhole, or
+                        // the server warped it. For a bot, the route it was following starts from where it no
+                        // longer is — drop it, so the next Think plans from where it is. (Its next position packet
+                        // carries the flash bit, from the sim's FlashTick — see SendBot.)
+                        FindBot(ad, e.PrimaryId.Int)?.Nav.Invalidate();
+                        break;
+
+                    case EventKind.BallPickedUp:
+                        // A bot came within reach of a catchable ball: its client would ask the server for it. The
+                        // sim does not hand the ball over itself; if the server grants it, its ball record names the
+                        // bot, and ReconcileBallToSim gives the sim that record. PrimaryId = ball, SecondaryId = the ship.
+                        if (ad.Balls is not null && e.PrimaryId.Int == SimBallExternalId
+                            && FindBot(ad, e.SecondaryId.Int) is Bot catcher)
                         {
-                            warped.Nav.Invalidate();
-                            warped.WarpFlashPending = true;
+                            ad.Balls.TryPickupBall(arena, 0, catcher.Player);
                         }
+                        break;
+
+                    case EventKind.BallFired:
+                        // A bot threw the ball (its kick, or its carry timer running out): tell the server, with the
+                        // throw exactly as the sim made it — the event is the whole throw packet.
+                        if (ad.Balls is not null && e.PrimaryId.Int == SimBallExternalId
+                            && FindBot(ad, e.SecondaryId.Int) is Bot thrower)
+                        {
+                            ServerTick simNow = ServerTick.Now - (uint)Math.Max(0, ad.TickDebt);
+                            uint age = world.CurrentTick > e.Tick ? world.CurrentTick - e.Tick : 0u;
+                            if (!ad.Balls.TryShootBall(arena, 0, thrower.Player, (short)e.IntA, (short)e.IntB,
+                                    (short)(e.IntD & 0xFFFF), (short)(e.IntD >> 16), simNow - age))
+                            {
+                                // Refused: the server's ball is unchanged, but the sim's is loose. Give the sim the
+                                // server's record again.
+                                ad.LastBallRecord = default;
+                            }
+                        }
+                        break;
+
+                    case EventKind.FlagDropRequested:
+                        // A bot's client would ask the server to drop its flags (carry timer ran out, hit in a safe
+                        // zone, ship reset). The sim keeps them until the server rules; the drop then reaches the sim
+                        // as the bot's new flag count (Callback_FlagLost → DrainFlagChanges).
+                        if (ad.CarryFlags is not null && FindBot(ad, e.PrimaryId.Int) is Bot dropper)
+                            ad.CarryFlags.TryDropFlags(dropper.Player);
                         break;
 
                     case EventKind.GoalScored:
@@ -1340,23 +1707,6 @@ namespace SS.Bots
                         long goalKey = ((long)e.PrimaryId.Int << 32) | (uint)e.SecondaryId.Int;
                         if (ad.GoalsThisTick.Add(goalKey))
                             HandleGoalScored(ad, arena, world, in e);
-                        break;
-
-                    case EventKind.BallFired:
-                        // DIAG (temporary): pinpoint the ejection-location problem. Logs the ball's position
-                        // (px, post-heartbeat) and velocity, and the firing ship id — so we can see whether
-                        // the ball is far from the ship (mirror/sub-tick lag) or the velocity is oversized.
-                        if (ad.SimBallSlot >= 0 && (uint)ad.SimBallSlot < (uint)world.Canonical.MaxBalls
-                            && world.Canonical.BallSlotInUse[ad.SimBallSlot])
-                        {
-                            ref readonly SimBall bf = ref world.Canonical.Balls[ad.SimBallSlot];
-                            // vel = sim ball velocity (Coordinates1000/tick, mirrored 1:1 to the wire as the
-                            // ship-velocity unit). friction = the ball's per-tick decel model. If the ball
-                            // travels ~2x a client's, compare vel magnitude to your Soccer:BallSpeed and the
-                            // friction to Soccer:BallFriction — that says physics/settings vs a wiring scale.
-                            _logManager.LogM(LogLevel.Info, nameof(BotsModule),
-                                $"BALLFIRE by={e.SecondaryId.Int} ballPx=({bf.Coordinates1000.X / 1000},{bf.Coordinates1000.Y / 1000}) vel=({bf.Velocity.X},{bf.Velocity.Y}) friction={bf.BallFriction} maxVel={bf.BallMaxVelocity}");
-                        }
                         break;
 
                     case EventKind.WeaponHit:
@@ -1432,7 +1782,9 @@ namespace SS.Bots
 
         // victimId died; attackerId is the killer the engine stamped on PlayerDied (== victimId for a
         // suicide/environmental death, or an unresolved id that just falls through to self-attribution).
-        private void HandleDeath(ArenaData ad, Arena arena, int victimId, int attackerId)
+        // For a bot, the server's ruling is made here: the kill packet to every client, then the same ruling to
+        // the sim (PlayerDeath), which applies the outcome — the sim only exploded the ship.
+        private void HandleDeath(ArenaData ad, Arena arena, ReplayController world, int victimId, int attackerId)
         {
             if (!ad.PlayerById.TryGetValue(victimId, out Player? victim))
                 return;
@@ -1462,7 +1814,12 @@ namespace SS.Bots
             // The engine decided this ship died; tell the server/clients so scoring and the normal
             // death/respawn flow happen. FakeKill needs a killer — self-attribute when the death was
             // environmental / unattributed (attackerId == victim or an id we don't track).
-            _game.FakeKill(killer ?? victim, victim, 0, flagCount);
+            Player killerOrSelf = killer ?? victim;
+            _game.FakeKill(killerOrSelf, victim, 0, flagCount);
+
+            // The sim gets exactly what that kill packet told the clients: no points, the flags transferred and the
+            // packet's green (FakeKill sends prize 0).
+            world.PlayerDeath(new ID(victim.Id), new ID(killerOrSelf.Id), 0, flagCount, 0, world.CurrentTick + 1);
 
             if (ad.CarryFlags is not null && killer is not null && flagCount > 0)
                 ad.CarryFlags.TransferFlagsForPlayerKill(arena, victim, killer);
@@ -1548,10 +1905,11 @@ namespace SS.Bots
             return new BallView(true, owner, ballPos, ballVel, carrierId, hasGoal, goal, hasDefend, defendGoal, holdTicksLeft, lastToucherId);
         }
 
-        // Forces the sim ball to the server's authoritative state (the server owns ownership; the sim only
-        // predicts). Seeds the sim ball on first use / after a respawn, corrects a mispredicted carrier, and
-        // starts a loose flight when the server says the ball was fired. A loose ball both already agree on is
-        // left alone so the sim keeps simulating its flight — we do NOT reset a loose ball's position each tick.
+        // Gives the sim the server's ball record whenever it changes — the record Continuum's clients get in the
+        // server's ball packet: who holds the ball, or where and how it was last thrown and when. The sim treats
+        // it as clients do: a held record is the only thing that makes a ship carry the ball (its own catch is
+        // only a request), and a loose one is flown on from the throw to where the ball is now. Between changes
+        // the sim flies the ball itself, so an unchanged record is not given again.
         private void ReconcileBallToSim(ArenaData ad, Arena arena, ReplayController world)
         {
             if (ad.Balls is null || !ad.Balls.TryGetBallData(arena, 0, out BallData server))
@@ -1559,141 +1917,105 @@ namespace SS.Bots
 
             WorldState w = world.Canonical;
             int slot = world.GetOrAllocateBallSlot(new ID(SimBallExternalId));
+            if (slot <= 0)
+                return; // every ball slot in the sim is taken
             ad.SimBallSlot = slot;
             uint applyTick = world.CurrentTick + 1;
-
             bool simActive = (uint)slot < (uint)w.MaxBalls && w.BallSlotInUse[slot];
-            bool simHeld = simActive && w.TryGetBallCarrierSlot(slot, out _);
 
-            switch (server.State)
+            if (server.State is not (BallState.Carried or BallState.OnMap))
             {
-                case BallState.Carried:
-                    // Desired: held by the server's carrier. Sync unless the sim already holds it for that same
-                    // player (this also attaches a ball a bot's pickup wasn't granted to the real winner).
-                    if (server.Carrier is not null)
-                    {
-                        bool alreadyRight = simHeld
-                            && w.TryGetBallCarrierSlot(slot, out int cs)
-                            && w.Ships[cs].ID.Int == server.Carrier.Id;
-                        if (!alreadyRight)
-                        {
-                            world.SyncBallState(new ID(SimBallExternalId), held: true, new ID(server.Carrier.Id),
-                                default, default, (ushort)server.Freq, 0, applyTick);
-                        }
-                    }
-                    break;
-
-                case BallState.OnMap:
-                    // Desired: loose. Only sync when the sim isn't already loose-and-active (it still predicts a
-                    // hold, or has no ball yet) — otherwise leave the sim's flight untouched. Position = the
-                    // server's fire origin (correct for a fresh fire; a stale loose ball is the skip case).
-                    if (!(simActive && !simHeld))
-                    {
-                        Point pos = new(server.X * 1000, server.Y * 1000);
-                        Point vel = new(server.XSpeed, server.YSpeed);
-                        int ticksSinceFired = (int)(ServerTick.Now - server.Time);
-                        ID lastHolder = server.Carrier is not null ? new ID(server.Carrier.Id) : ID.InvalidID;
-                        world.SyncBallState(new ID(SimBallExternalId), held: false, lastHolder,
-                            pos, vel, (ushort)server.Freq, ticksSinceFired, applyTick);
-                    }
-                    break;
-
-                default: // Waiting / None — not in play. Drop the sim ball if it lingers (e.g. after a goal).
-                    if (simActive)
-                        world.EnqueueCommand(PhysicsAdapter.BallRemoveCommand(slot, applyTick));
-                    break;
+                // Waiting / None — not in play. Drop the sim ball if it lingers (e.g. after a goal).
+                if (simActive)
+                    world.EnqueueCommand(PhysicsAdapter.BallRemoveCommand(slot, applyTick));
+                ad.LastBallRecord = default;
+                return;
             }
-        }
 
-        // Keep the server (authoritative) and the sim (predictor) in agreement on ball ownership, then correct
-        // the sim. STATE-based, not transition-based: transition detection missed a sim drop-and-re-grab within
-        // one tick (no net carrier change) so the server never learned the bot held it — a persistent desync.
-        // Here we compare the current states every call: if the sim predicts a bot holds a ball the server
-        // hasn't granted, request the pickup; if the sim released a ball the server still has a bot holding,
-        // request the shot; then SyncBallState the sim to the server's ruling (the "undo").
-        private void SyncBallOwnership(ArenaData ad, Arena arena, ReplayController world)
-        {
-            if (ad.Balls is null || !ad.Balls.TryGetBallData(arena, 0, out BallData server))
+            BallRecord record = new(server.State, server.Carrier?.Id ?? -1, server.X, server.Y, server.XSpeed, server.YSpeed, server.Time);
+            if (simActive && record == ad.LastBallRecord)
                 return;
 
-            WorldState w = world.Canonical;
-            int simCarrierShip = SimCarrierShipSlot(ad, world);
-
-            if (simCarrierShip >= 0)
+            ID holder = server.Carrier is not null ? new ID(server.Carrier.Id) : ID.InvalidID;
+            Point position = new(server.X * 1000, server.Y * 1000);
+            bool fed;
+            if (server.State == BallState.Carried)
             {
-                // Sim predicts a ship holds the ball. If it's one of our bots and the server hasn't granted the
-                // ball to that bot, request the pickup (the server arbitrates; a rejection is undone below).
-                Bot? bot = FindBotByShipSlot(ad, simCarrierShip);
-                if (bot is not null && !(server.State == BallState.Carried && server.Carrier == bot.Player))
-                    ad.Balls.TryPickupBall(arena, 0, bot.Player);
-            }
-            else if (server.State == BallState.Carried && server.Carrier is { Type: ClientType.Fake } carrier
-                     && (uint)ad.SimBallSlot < (uint)w.MaxBalls && w.BallSlotInUse[ad.SimBallSlot])
-            {
-                // Sim shows the ball loose but the server still has a BOT holding it — the sim released it (kick
-                // or carry-timer auto-throw). Tell the server, with the sim ball's fire position/velocity. Only
-                // for the server's own carrier, so DoShootBall's "was carrying" check always passes.
-                ref readonly SimBall ball = ref w.Balls[ad.SimBallSlot];
-                ad.Balls.TryShootBall(arena, 0, carrier,
-                    (short)(ball.Coordinates1000.X / 1000), (short)(ball.Coordinates1000.Y / 1000),
-                    (short)ball.Velocity.X, (short)ball.Velocity.Y, ServerTick.Now);
-            }
-
-            ReconcileBallToSim(ad, arena, world);
-        }
-
-        // The ship slot carrying the sim ball, or -1 when the ball is loose / absent.
-        private static int SimCarrierShipSlot(ArenaData ad, ReplayController world)
-        {
-            WorldState w = world.Canonical;
-            return ad.SimBallSlot >= 0 && (uint)ad.SimBallSlot < (uint)w.MaxBalls
-                && w.BallSlotInUse[ad.SimBallSlot] && w.TryGetBallCarrierSlot(ad.SimBallSlot, out int shipSlot)
-                ? shipSlot : -1;
-        }
-
-        private static Bot? FindBotByShipSlot(ArenaData ad, int shipSlot)
-        {
-            foreach (Bot b in ad.Bots)
-                if (b.ShipSlot == shipSlot)
-                    return b;
-            return null;
-        }
-
-        // Kicks the ball a bot carries toward its BallTarget (a goal), at the ship's SoccerBallSpeed setting.
-        private void TryBotKick(ArenaData ad, ReplayController world, Bot bot, uint cmdTick, Point target)
-        {
-            WorldState w = world.Canonical;
-            if (!w.TryGetBallCarrierSlot(ad.SimBallSlot, out int carrierSlot) || carrierSlot != bot.ShipSlot)
-                return; // only the actual carrier can kick
-
-            ref readonly ShipState s = ref w.Ships[bot.ShipSlot];
-            double dx = target.X - s.Coordinates1000.X;
-            double dy = target.Y - s.Coordinates1000.Y;
-            double len = Math.Sqrt(dx * dx + dy * dy);
-            double speed = s.ShipSettings.SoccerBallSpeed;
-            double vx = s.Velocity.X, vy = s.Velocity.Y;
-
-            // Lead the shot so the ball flies STRAIGHT at the target despite the ship's drift. The fire adds a
-            // kick of magnitude SoccerBallSpeed to the ship's velocity; picking the kick direction so the
-            // resultant (shipVel + kick) points at the target means solving |t*u - shipVel| = speed for t>0
-            // (u = unit toward target). The ball then travels to the goal at speed t. If the ship is moving too
-            // fast to fully compensate (disc < 0), fall back to a plain forward kick and accept some skew.
-            Point vel;
-            if (len <= 0)
-            {
-                vel = s.Velocity;
+                // Held: the record names the carrier (none = a ball the server holds back, which stays frozen).
+                fed = world.SyncBallState(new ID(SimBallExternalId), held: true, holder,
+                    position, default, (ushort)server.Freq, 0, applyTick);
             }
             else
             {
-                double ux = dx / len, uy = dy / len;
-                double dDotV = ux * vx + uy * vy;
-                double disc = dDotV * dDotV - (vx * vx + vy * vy) + speed * speed;
-                double t = disc >= 0 ? dDotV + Math.Sqrt(disc) : -1;
-                vel = t > 0
-                    ? new Point((int)(ux * t), (int)(uy * t))
-                    : new Point((int)(vx + ux * speed), (int)(vy + uy * speed));
+                // Loose: the throw (origin, velocity, the moment of the throw — on the sim's clock, as for real
+                // players' packets) and the last thrower. The sim flies it on from the throw to now.
+                long fireTick = (long)world.CurrentTick + ad.TickDebt - Math.Max(0, ServerTick.Now - server.Time);
+                fed = world.SyncBallState(new ID(SimBallExternalId), held: false, holder,
+                    position, new Point(server.XSpeed, server.YSpeed), (ushort)server.Freq,
+                    (int)((long)applyTick - fireTick), applyTick, recordTimestamp: fireTick > 0 ? (uint)fireTick : 0u);
             }
-            world.EnqueueCommand(PhysicsAdapter.BallFireCommand(bot.ShipSlot, ad.SimBallSlot, cmdTick, s.Coordinates1000, vel, (short)s.Frequency));
+
+            if (fed)
+                ad.LastBallRecord = record;
+        }
+
+        // A bot is lining up a throw (Bot.KickPending). The sim throws the ball along the ship's facing, at the
+        // ship's velocity plus Soccer:BallSpeed, so the bot has to face the direction that sends the ball at its
+        // target — allowing for its own drift — and throw once it does. Returns the facing to steer toward this
+        // tick; enqueues the throw when the ship already faces it (or has tried for long enough). Gives up when
+        // the bot no longer carries the ball.
+        private byte TryBotKick(ArenaData ad, ReplayController world, Bot bot, uint cmdTick, byte steerRotation)
+        {
+            WorldState w = world.Canonical;
+            if (ad.SimBallSlot <= 0 || (uint)ad.SimBallSlot >= (uint)w.MaxBalls || !w.BallSlotInUse[ad.SimBallSlot]
+                || !w.TryGetBallCarrierSlot(ad.SimBallSlot, out int carrierSlot) || carrierSlot != bot.ShipSlot)
+            {
+                bot.KickPending = false; // only the carrier can throw
+                return steerRotation;
+            }
+
+            ref readonly ShipState s = ref w.Ships[bot.ShipSlot];
+            byte kickRotation = KickRotation(in s, bot.KickTarget);
+
+            // The throw goes along the facing the ship has after this tick's turn. Steering holds no turn key once
+            // the ship faces kickRotation, so a ship already there throws along it.
+            if (s.Rotation == kickRotation || (int)(cmdTick - bot.KickDeadline) >= 0)
+            {
+                world.EnqueueCommand(PhysicsAdapter.BallFireCommand(bot.ShipSlot, ad.SimBallSlot, cmdTick));
+                bot.KickPending = false;
+            }
+
+            return kickRotation;
+        }
+
+        // The facing that throws the ball at `target`. The throw adds SoccerBallSpeed along the facing to the ship's
+        // velocity; to have the resultant (shipVel + kick) point straight at the target, solve |t*u - shipVel| =
+        // speed for t > 0 (u = unit vector toward the target) and face along t*u - shipVel. If the ship is moving
+        // too fast to fully compensate, just face the target and accept some skew. The facing is one of the 40
+        // ship rotations, so the aim is to the nearest of those.
+        private static byte KickRotation(in ShipState s, Point target)
+        {
+            double dx = target.X - s.Coordinates1000.X;
+            double dy = target.Y - s.Coordinates1000.Y;
+            double len = Math.Sqrt(dx * dx + dy * dy);
+            if (len <= 0)
+                return s.Rotation;
+
+            double speed = s.ShipSettings.SoccerBallSpeed;
+            double vx = s.Velocity.X, vy = s.Velocity.Y;
+            double ux = dx / len, uy = dy / len;
+            double dDotV = ux * vx + uy * vy;
+            double disc = dDotV * dDotV - (vx * vx + vy * vy) + speed * speed;
+            double t = disc >= 0 ? dDotV + Math.Sqrt(disc) : -1;
+
+            double kx = t > 0 ? ux * t - vx : ux;
+            double ky = t > 0 ? uy * t - vy : uy;
+            double klen = Math.Sqrt(kx * kx + ky * ky);
+            if (klen <= 0)
+                return s.Rotation;
+
+            // DirectionToRotation takes integer components; scale the unit vector up so rounding does not matter.
+            return WorldState.DirectionToRotation((int)Math.Round(kx / klen * 1_000_000), (int)Math.Round(ky / klen * 1_000_000));
         }
 
         // The sim detected the ball entering a goal. Credit the goal server-side (advisors + scoring callback
@@ -1744,6 +2066,17 @@ namespace SS.Bots
 
                 ad.EventCollector = new PhysicsEventCollector();
                 ad.World.SetEventListener(ad.EventCollector);
+
+                // The settings the world was just configured with, so SyncSettings can tell when they change. (Read
+                // again rather than passed back: nothing changes them between the two reads on this thread that
+                // SyncSettings would not then pick up.)
+                byte[] settings = new byte[S2C_ClientSettings.Length];
+                if (_clientSettings.GetClientSettingsData(arena, settings) == settings.Length)
+                    ad.AppliedSettings = settings;
+
+                // And the arena's head count, at the first pump.
+                ad.SentPlayerCount = -1;
+                Volatile.Write(ref ad.RosterChanged, 1);
 
                 // DIAG (temporary): have the sim say what each rollback did to the weapons in flight (added /
                 // removed / adjusted), so the REWIND line can count it. The server itself has no use for
@@ -1878,12 +2211,20 @@ namespace SS.Bots
 
                 ReplayController world = ad.World;
                 int slot = world.GetOrAllocateShipSlot(new ID(botPlayer.Id));
+                if (slot <= 0)
+                {
+                    _chat.SendMessage(caller, "Bots: the simulation has no ship slot left in this arena.");
+                    _fake.EndFaked(botPlayer);
+                    return;
+                }
+
                 C2S_PositionPacket spawn = new() { X = spawnX, Y = spawnY };
                 world.EnqueueCommand(PhysicsAdapter.ShipAddCommand(slot, world.CurrentTick + 1, botPlayer.Id, ship, freq, in spawn));
 
                 ad.AddedShipIds.Add(botPlayer.Id);
                 ad.PlayerById[botPlayer.Id] = botPlayer;
-                ad.Bots.Add(new Bot { Player = botPlayer, ShipSlot = slot, Brain = brain });
+                ad.Bots.Add(new Bot { Player = botPlayer, ShipSlot = slot, Brain = brain, SimShip = ship, SimFreq = freq });
+                Volatile.Write(ref ad.RosterChanged, 1);
 
                 _chat.SendMessage(caller, $"Bots: spawned '{name}' ({brainLabel}, freq {freq}).");
             }, arena))
@@ -1937,17 +2278,33 @@ namespace SS.Bots
         {
             int count = ad.Bots.Count;
 
-            foreach (Bot bot in ad.Bots)
-            {
-                ad.World?.EnqueueCommand(PhysicsAdapter.ShipRemoveCommand(bot.ShipSlot, ad.World.CurrentTick + 1));
-                ad.PlayerById.Remove(bot.Player.Id);
-                ad.AddedShipIds.Remove(bot.Player.Id);
-                _fake.EndFaked(bot.Player);
-            }
-
-            ad.Bots.Clear();
+            while (ad.Bots.Count > 0)
+                RemoveBot(ad, ad.Bots[^1], endFake: true);
 
             return count;
+        }
+
+        /// <summary>
+        /// Removes one bot: its ship leaves the sim and its slot is let go. Must run on the arena's thread.
+        /// </summary>
+        /// <param name="endFake">Also end its fake player. False for a bot that is already leaving the arena.</param>
+        private void RemoveBot(ArenaData ad, Bot bot, bool endFake)
+        {
+            ad.Bots.Remove(bot);
+
+            int id = bot.Player.Id;
+            if (ad.World is ReplayController world)
+            {
+                world.EnqueueCommand(PhysicsAdapter.ShipRemoveCommand(bot.ShipSlot, world.CurrentTick + 1));
+                world.ReleaseShipSlot(new ID(id)); // after the removal; held for one more horizon
+            }
+
+            ad.PlayerById.Remove(id);
+            ad.AddedShipIds.Remove(id);
+            Volatile.Write(ref ad.RosterChanged, 1);
+
+            if (endFake)
+                _fake.EndFaked(bot.Player);
         }
 
         [CommandHelp(
@@ -2154,18 +2511,14 @@ namespace SS.Bots
                 {
                     (Player botPlayer, short freq, IBotBrain brain) = pending[i];
 
-                    // The simulation has a fixed number of ship slots (MaxShips) and throws once they are
+                    // The simulation has a fixed number of ship slots (MaxShips) and answers 0 once they are
                     // gone, so a request for more bots than the arena can hold ends the run here. End the
                     // fakes that did not get a sim slot so they do not linger as shipless players.
-                    int slot;
-                    try
-                    {
-                        slot = world.GetOrAllocateShipSlot(new ID(botPlayer.Id));
-                    }
-                    catch (Exception ex)
+                    int slot = world.GetOrAllocateShipSlot(new ID(botPlayer.Id));
+                    if (slot <= 0)
                     {
                         _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
-                            $"Load test stopped at {spawned} bot(s): the simulation has no ship slots left. {ex.Message}");
+                            $"Load test stopped at {spawned} bot(s): the simulation has no ship slots left.");
 
                         for (int j = i; j < pending.Count; j++)
                             _fake.EndFaked(pending[j].player);
@@ -2179,10 +2532,12 @@ namespace SS.Bots
 
                     ad.AddedShipIds.Add(botPlayer.Id);
                     ad.PlayerById[botPlayer.Id] = botPlayer;
-                    ad.Bots.Add(new Bot { Player = botPlayer, ShipSlot = slot, Brain = brain });
+                    ad.Bots.Add(new Bot { Player = botPlayer, ShipSlot = slot, Brain = brain, SimShip = ship, SimFreq = freq });
 
                     spawned++;
                 }
+
+                Volatile.Write(ref ad.RosterChanged, 1);
             }, arena);
 
             if (!queued)
@@ -2258,33 +2613,62 @@ namespace SS.Bots
             // still governs the real cadence.
             public bool NewDecisionPending;
 
-            // Weapon-visual pending: set by ProcessEvents when the sim emits a WeaponFired/RepelFired for this
-            // bot (the weapon it actually SPAWNED), and CLEARED when the send that carries the weapon goes out.
-            // A fire triggers an immediate send that same pump, so this lives ~one pump.
-            public bool FiredThisTick;
-            public WeaponCodes LastFiredType;
-            public byte LastFiredLevel;
+            // The ship and freq the sim was last given for this bot (at spawn, or by DrainShipChanges), so a server
+            // ship/freq change it already has is not applied twice.
+            public ShipType SimShip;
+            public short SimFreq;
 
-            // The exact ship state the sim SPAWNED this heartbeat's weapon from (position/facing/velocity),
-            // captured at fire time. Broadcast verbatim in the weapon packet so a client re-simulating from it
-            // spawns the weapon at the identical point/heading/velocity and stays deterministic. Only read when
-            // FiredThisTick is set (where it was captured this heartbeat).
+            // A throw being lined up (TryBotKick): the bot turns to the facing that sends the ball at KickTarget
+            // and throws once it gets there, or at KickDeadline (a sim tick) at the latest.
+            public bool KickPending;
+            public Point KickTarget;
+            public uint KickDeadline;
+
+            // Weapon packet pending: set by CaptureBotFires when the sim committed a shot for this bot
+            // (FireCommitted), and CLEARED when the send that carries the weapon goes out. A fire triggers an
+            // immediate send that same pump, so this lives ~one pump.
+            public bool FiredThisTick;
+
+            // The ship as it was on the tick of the shot (its Report* snapshot — what Continuum's client sends),
+            // the weapon word the sim built for it, and that tick, so the broadcast carries the shot exactly as it
+            // was fired and backdates the packet Time to it (→ C2SLatency, so a traveling weapon fast-forwards to
+            // our sim). Only read when FiredThisTick is set.
             public ShipState FireShip;
-            // The sim tick the weapon was fired at, so the broadcast can backdate the packet Time to the true
-            // fire moment (→ C2SLatency), telling clients how far to fast-forward a traveling weapon.
+            public ushort FireWord;
             public uint FireTick;
 
-            // Adaptive position-send state (mirrors Continuum's sub_43C920): we send at the base rate while
-            // the bot is moving/turning, back off (2x / 4x) while it holds still, and send IMMEDIATELY on a
-            // fire. These track what was last broadcast so we can tell "has it moved since?".
+            // Adaptive position-send state (mirrors Continuum's sub_43C920): we send at the base rate while the
+            // bot's velocity or facing changes, back off (2x / 4x) while they hold, and send IMMEDIATELY on a
+            // fire, a warp or a change of thrust. These track what the last packet carried.
+            public bool HasSent;
             public uint LastSentTick;
-            public Point LastSentPos;
-            public byte LastSentRot;
-
-            // Set when the sim warps this bot's ship (EventKind.WarpFlash), cleared by the position packet
-            // that carries the flash bit for it. That packet is sent at once rather than at the usual rate.
-            public bool WarpFlashPending;
+            public Point LastSentVelocity;
+            public int LastSentDirection;
+            public uint LastSentFlashTick;
+            public uint LastSentThrustChangeTick;
         }
+
+        // What the sim was last told about a real player's ship: its ship and freq (to tell which server changes
+        // are new), and the toggles and bounty its packets last reported (relayed to the sim only when they change).
+        private struct RealPlayerState
+        {
+            public ShipType Ship;
+            public short Freq;
+            public int LastToggles;
+            public int LastBounty;
+        }
+
+        // The server's ruling on a death a real player's client reported, waiting for the pump.
+        private readonly record struct KillVerdict(int KilledId, int KillerId, short Points, short FlagCount, sbyte Green, ServerTick Time);
+
+        // A ship/freq change the server made, waiting for the pump.
+        private readonly record struct ShipChange(Player Player, ShipType Ship, short Freq, ServerTick Time);
+
+        // A player who left the arena, waiting for the pump.
+        private readonly record struct Departure(Player Player, ServerTick Time);
+
+        // The parts of the server's ball record that its ball packet carries, to tell when it changes.
+        private readonly record struct BallRecord(BallState State, int CarrierId, short X, short Y, short XSpeed, short YSpeed, ServerTick Time);
 
         // A real player's position packet, copied off the callback's thread for the heartbeat to apply to
         // the sim on the arena thread. Carries the ship/freq too, since the ship may need adding on first
@@ -2326,6 +2710,39 @@ namespace SS.Bots
             /// <summary>Bots whose carried-flag count the server's flag game has just changed. Filled by the
             /// flag callbacks (any thread), drained by the pump, which sends the sim the new count.</summary>
             public readonly ConcurrentQueue<Player> FlagChanges = new();
+
+            /// <summary>The server's rulings on deaths that real players' clients reported (Callback_Kill), for
+            /// the pump to give the sim. Any thread in, arena thread out.</summary>
+            public readonly ConcurrentQueue<KillVerdict> KillVerdicts = new();
+
+            /// <summary>Ship/freq changes the server made (Callback_ShipFreqChange), for the pump to give the sim.
+            /// Any thread in, arena thread out.</summary>
+            public readonly ConcurrentQueue<ShipChange> ShipChanges = new();
+
+            /// <summary>Players who left the arena (Callback_PlayerAction), whose ships the pump takes out of the
+            /// sim. Any thread in, arena thread out.</summary>
+            public readonly ConcurrentQueue<Departure> Departures = new();
+
+            /// <summary>1 when a player has entered or left the arena since the sim was last told the head count
+            /// (SyncArenaPlayerCount). Set from any thread; read and cleared by the pump.</summary>
+            public int RosterChanged;
+
+            /// <summary>The head count the sim was last given, or -1. Arena-thread owned.</summary>
+            public int SentPlayerCount = -1;
+
+            /// <summary>The arena settings (the client-settings bytes) the sim was last given, to notice a change
+            /// (SyncSettings). Null until the world is built. Arena-thread owned.</summary>
+            public byte[]? AppliedSettings;
+
+            /// <summary>Real players with a ship in the sim, by player id: what the sim was last told about them.
+            /// Arena-thread owned.</summary>
+            public readonly Dictionary<int, RealPlayerState> RealPlayers = new();
+
+            /// <summary>The server ball record the sim was last given (see ReconcileBallToSim). Arena-thread owned.</summary>
+            public BallRecord LastBallRecord;
+
+            /// <summary>Set once the "no ship slot left" warning has been logged. Arena-thread owned.</summary>
+            public bool WarnedShipsFull;
 
             /// <summary>The arena's authoritative simulation, or null until a world can be built.</summary>
             public ReplayController? World;
@@ -2462,6 +2879,15 @@ namespace SS.Bots
                 while (PositionInputs.TryDequeue(out _)) { }
                 while (BrickInputs.TryDequeue(out _)) { }
                 while (FlagChanges.TryDequeue(out _)) { }
+                while (KillVerdicts.TryDequeue(out _)) { }
+                while (ShipChanges.TryDequeue(out _)) { }
+                while (Departures.TryDequeue(out _)) { }
+                RosterChanged = 0;
+                SentPlayerCount = -1;
+                AppliedSettings = null;
+                RealPlayers.Clear();
+                LastBallRecord = default;
+                WarnedShipsFull = false;
                 ActiveBricks.Clear();
                 WarnedBricksFull = false;
                 World = null;

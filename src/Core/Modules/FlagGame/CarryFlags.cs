@@ -221,6 +221,24 @@ namespace SS.Core.Modules.FlagGame
             return TransferFlagsForPlayerKill(arena, killed, killer, true);
         }
 
+        bool ICarryFlagGame.TryDropFlags(Player player)
+        {
+            if (player is null)
+                return false;
+
+            // The same state checks as the drop-flags packet.
+            Arena? arena = player.Arena;
+            if (arena is null
+                || player.Status != PlayerState.Playing
+                || player.Ship == ShipType.Spec
+                || !arena.TryGetExtraData(_adKey, out ArenaData? _))
+            {
+                return false;
+            }
+
+            return DropFlags(arena, player);
+        }
+
         private short TransferFlagsForPlayerKill(Arena arena, Player killed, Player killer, bool modify)
         {
             if (arena == null
@@ -587,8 +605,15 @@ namespace SS.Core.Modules.FlagGame
             if (!arena.TryGetExtraData(_adKey, out ArenaData? ad))
                 return;
 
+            DropFlags(arena, player);
+        }
+
+        // Drops the flags a player carries, as its drop-flags packet asks: tells everyone, then lets the flag rules
+        // place them. Shared by the packet handler and ICarryFlagGame.TryDropFlags.
+        private bool DropFlags(Arena arena, Player player)
+        {
             if (player.Packet.FlagsCarried == 0)
-                return;
+                return false;
 
             S2C_FlagDrop flagDropPacket = new(player.ArenaSlot);
             _network.SendToArena(arena, null, ref flagDropPacket, NetSendFlags.Reliable);
@@ -597,6 +622,8 @@ namespace SS.Core.Modules.FlagGame
                 arena,
                 player,
                 ((player.Position.Status & PlayerPositionStatus.Safezone) == PlayerPositionStatus.Safezone) ? AdjustFlagReason.InSafe : AdjustFlagReason.Dropped);
+
+            return true;
         }
 
         #endregion
