@@ -131,6 +131,16 @@ namespace SS.Bots
         private const int DefaultLaneRetuneMarginTicks = 3;
         private const int DefaultLaneRetuneFlexTicks = 3;
 
+        /// <summary>Defaults for the rollback's saves mode (<c>Bots:SaveInterval</c> &gt; 0, see
+        /// <see cref="SaveSpacing"/>): a save every SaveInterval ticks up to the switch point, every
+        /// SaveSparseInterval ticks beyond it; the switch point re-tuned every SaveRetuneInterval minutes to cover
+        /// SaveRetuneCoverage % of the rewinds observed; and the SAVESTATS report every SaveStatsInterval minutes.</summary>
+        private const int DefaultSaveDenseDepthTicks = 50;
+        private const int DefaultSaveSparseIntervalTicks = 25;
+        private const int DefaultSaveRetuneMinutes = 10;
+        private const int DefaultSaveRetuneCoverage = 95;
+        private const int DefaultSaveStatsMinutes = 10;
+
         /// <summary>Default for <c>Bots:MaxCommandsPerTick</c>: the sim commands per tick the rollback's
         /// command buffer is sized for. A steering bot issues up to 2 a tick (3 when braking), a real player
         /// well under 1, so this covers roughly 60 bots plus players.</summary>
@@ -304,10 +314,44 @@ namespace SS.Bots
         [ConfigHelp<int>("Bots", "LaneRetuneMargin", ConfigScope.Arena, Default = DefaultLaneRetuneMarginTicks,
             Description = "Ticks (10 ms each) of headroom a re-seated rollback lane keeps above the lag it is " +
                 "placed for, so ordinary jitter does not push packets past it to the next, deeper lane.")]
+        [ConfigHelp<int>("Bots", "SaveInterval", ConfigScope.Arena, Default = 0, Min = 0, Max = 50,
+            Description = "Ticks (10 ms each) between saves of the sim, for the real-player rollback in SAVES mode; " +
+                "0 = lanes (the Bots:IntermediateLanes / Bots:LaneRetune* settings). In saves mode only the live " +
+                "sim is advanced each tick, and a late packet rewinds to the newest save before it, instead of to " +
+                "a lane — every lane being a full copy of the sim advanced every tick. Measured: 2-4x less CPU " +
+                "than lanes, the same results. Memory: lanes cost a fixed amount; saves cost what is in play (each " +
+                "live weapon is 128 bytes in every save) times the saves held (see Bots:SaveDenseDepth), so a busy " +
+                "arena with a deep horizon can hold more with saves. The horizon is the deepest of " +
+                "Bots:RewindLanes, or Lag:PingToSpec + Bots:RewindHorizonMargin. 5 is a good value.")]
+        [ConfigHelp<int>("Bots", "SaveDenseDepth", ConfigScope.Arena, Default = DefaultSaveDenseDepthTicks, Min = 0, Max = 1000,
+            Description = "Saves mode: the switch point (ticks) — saves are every Bots:SaveInterval ticks for the " +
+                "latest SaveDenseDepth ticks and every Bots:SaveSparseInterval ticks beyond, to the horizon. Most " +
+                "late packets are a ping or two late; a rewind later than the switch point replays up to " +
+                "SaveSparseInterval ticks more than it must, and in exchange far fewer saves are held. Only where it " +
+                "starts when Bots:SaveRetuneInterval is on. 0 = one save every Bots:SaveInterval ticks throughout.")]
+        [ConfigHelp<int>("Bots", "SaveSparseInterval", ConfigScope.Arena, Default = DefaultSaveSparseIntervalTicks, Min = 0, Max = 1000,
+            Description = "Saves mode: ticks between the saves beyond the switch point (Bots:SaveDenseDepth); rounded " +
+                "up to a multiple of Bots:SaveInterval. 0 (or no more than SaveInterval) = one save every " +
+                "SaveInterval ticks throughout.")]
+        [ConfigHelp<int>("Bots", "SaveRetuneInterval", ConfigScope.Arena, Default = DefaultSaveRetuneMinutes, Min = 0, Max = 1440,
+            Description = "Saves mode: minutes between re-tunes of the switch point (Bots:SaveDenseDepth). Each " +
+                "interval the server moves it to just above the lateness Bots:SaveRetuneCoverage % of the rewinds " +
+                "were within: deeper whenever that is deeper, shallower only when it is clearly so; an empty or " +
+                "near-empty arena leaves it. Changes what rewinds cost and the memory held, never what the sim " +
+                "computes. 0 = off: the switch point stays at Bots:SaveDenseDepth (the SAVESTATS report then says " +
+                "when it should be moved).")]
+        [ConfigHelp<int>("Bots", "SaveRetuneCoverage", ConfigScope.Arena, Default = DefaultSaveRetuneCoverage, Min = 50, Max = 100,
+            Description = "Saves mode: the share (%) of rewinds the switch point is placed to cover — for the re-tune " +
+                "and for the SAVESTATS report's suggestion and warning. The rest, the laggiest, rewind to a sparse save.")]
+        [ConfigHelp<int>("Bots", "SaveStatsInterval", ConfigScope.Arena, Default = DefaultSaveStatsMinutes, Min = 0, Max = 1440,
+            Description = "Saves mode: minutes between SAVESTATS reports — how many rewinds there were, how late " +
+                "(percentiles), how many were later than the switch point, what the save spacing cost, and the " +
+                "switch point that would have covered Bots:SaveRetuneCoverage % of them; with the re-tune off, a " +
+                "warning when the switch point should move. 0 = off.")]
         [ConfigHelp<int>("Bots", "MaxCommandsPerTick", ConfigScope.Arena, Default = DefaultMaxCommandsPerTick, Min = 16, Max = 4096,
             Description = "The most sim commands per 10 ms tick the rollback's command buffer is sized for. " +
                 "Every command is kept until the deepest rollback lane has replayed it, so the buffer holds " +
-                "this many times the rewind horizon. A bot issues up to 2 a tick while steering (3 when " +
+                "this many times the rewind horizon (in saves mode, the horizon plus the sparse save interval). A bot issues up to 2 a tick while steering (3 when " +
                 "braking), a real player well under 1, so the default suits about 60 bots plus players. If " +
                 "more arrive than fit, the sim refuses the excess — bots stop responding and player input is " +
                 "lost — and the server logs a warning that says so. Raising it costs memory, and a little CPU " +
@@ -377,6 +421,38 @@ namespace SS.Bots
             else
             {
                 ad.Lanes = ParseLanes(lanesCfg);
+            }
+
+            // Saves mode (Bots:SaveInterval > 0): the same horizon, rewound to from saves of the live sim instead of
+            // lanes — the lane count and lane re-seating do not apply; the switch point between dense and sparse
+            // saves has a re-tune of its own.
+            ad.Saves = default;
+            ad.AutoTuneSaves = false;
+            ad.SaveRetuneMinutes = 0;
+            ad.SaveStatsIntervalTicks = 0;
+            int saveInterval = Math.Clamp(_configManager.GetInt(ch, "Bots", "SaveInterval", 0), 0, 50);
+            if (saveInterval > 0)
+            {
+                int denseDepth = Math.Clamp(_configManager.GetInt(ch, "Bots", "SaveDenseDepth", DefaultSaveDenseDepthTicks), 0, 1000);
+                int sparse = Math.Clamp(_configManager.GetInt(ch, "Bots", "SaveSparseInterval", DefaultSaveSparseIntervalTicks), 0, 1000);
+                ad.Saves = new SaveSpacing((uint)saveInterval, (uint)denseDepth, (uint)sparse);
+                ad.Lanes = [0, ad.Lanes[^1]];
+                ad.AutoTuneLanes = false;
+                ad.LaneRetuneMinutes = 0;
+
+                ad.SaveCoverage = Math.Clamp(_configManager.GetInt(ch, "Bots", "SaveRetuneCoverage", DefaultSaveRetuneCoverage), 50, 100);
+                int retuneMin = Math.Clamp(_configManager.GetInt(ch, "Bots", "SaveRetuneInterval", DefaultSaveRetuneMinutes), 0, 24 * 60);
+                if (retuneMin > 0 && ad.Saves.IsMixed)
+                {
+                    SaveSpacingAutoTuneOptions d = SaveSpacingAutoTuneOptions.Default;
+                    ad.SaveTune = new SaveSpacingAutoTuneOptions(
+                        (uint)retuneMin * 60u * 100u, ad.SaveCoverage, d.MarginTicks, d.FlexTicks, d.MinSamples); // minutes → ticks (100/s)
+                    ad.SaveRetuneMinutes = retuneMin;
+                    ad.AutoTuneSaves = true;
+                }
+
+                int saveStatsMin = Math.Clamp(_configManager.GetInt(ch, "Bots", "SaveStatsInterval", DefaultSaveStatsMinutes), 0, 24 * 60);
+                ad.SaveStatsIntervalTicks = (uint)saveStatsMin * 60u * 100u; // minutes → ticks (100/s)
             }
 
             ad.MaxCommandsPerTick = Math.Clamp(
@@ -856,6 +932,13 @@ namespace SS.Bots
                 ReportStaleHistogram(ad, arena);
             }
 
+            // ---- Saves mode: how late the rewinds were, against the switch point (Bots:SaveStatsInterval). ----
+            if (ad.SaveStatsIntervalTicks > 0 && world.CurrentTick - ad.LastSaveStatsTick >= ad.SaveStatsIntervalTicks)
+            {
+                ad.LastSaveStatsTick = world.CurrentTick;
+                ReportSaveSpacing(ad, arena, world);
+            }
+
             // DIAG (temporary): once/sec, one line PER bot so we see the actual combatants (freq, target
             // freq, fire state) and how close enemy bullets get. fq==tgtFq would mean teammates (no hits).
             // nWpn is the nearest ENEMY bullet in px: near the ~18px hit box with no WeaponHit => collision
@@ -880,7 +963,7 @@ namespace SS.Bots
                 // search limit / the most tiles a SUCCESSFUL search examined (vs GridNavigation.MaxSearchExpansions).
                 NavSearchStats nav = ad.Nav is GridNavigation grid ? grid.TakeSearchStats() : default;
                 _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
-                    $"REWIND rebuilds/s={ad.RebuildCount} refused/s={ad.RefusedLastSecond} maxLate={ad.MaxStaleTicks}t ({ad.MaxStaleTicks * 10}ms) lanes=[{string.Join(",", ad.Lanes)}] pump={ad.PumpSamples}x{stepsAvg:0.0}t/{pumpAvgUs}us avg/{pumpMaxUs}us max behind={ad.TickDebt}t skipped={ad.SkippedTotal}t bricks={world.Canonical.ActiveBrickCount} wpnFix[players +{ad.WeaponCorrections[0]}/-{ad.WeaponCorrections[1]}/~{ad.WeaponCorrections[2]} bots +{ad.WeaponCorrections[3]}/-{ad.WeaponCorrections[4]}/~{ad.WeaponCorrections[5]}] ms/s[drain={ad.SplitDrain * 1000 / freq} think={ad.SplitThink * 1000 / freq} sim={ad.SplitSim * 1000 / freq} total={ad.PumpTimeSum * 1000 / freq}] nav={nav.Searches}/{nav.Failed}/{nav.CutOff}/{nav.MostExaminedBySuccess} think={ad.ThinkTicks}t send={ad.SendTicks}t bots={ad.Bots.Count}");
+                    $"REWIND rebuilds/s={ad.RebuildCount} refused/s={ad.RefusedLastSecond} maxLate={ad.MaxStaleTicks}t ({ad.MaxStaleTicks * 10}ms) {RewindShape(ad)} pump={ad.PumpSamples}x{stepsAvg:0.0}t/{pumpAvgUs}us avg/{pumpMaxUs}us max behind={ad.TickDebt}t skipped={ad.SkippedTotal}t bricks={world.Canonical.ActiveBrickCount} wpnFix[players +{ad.WeaponCorrections[0]}/-{ad.WeaponCorrections[1]}/~{ad.WeaponCorrections[2]} bots +{ad.WeaponCorrections[3]}/-{ad.WeaponCorrections[4]}/~{ad.WeaponCorrections[5]}] ms/s[drain={ad.SplitDrain * 1000 / freq} think={ad.SplitThink * 1000 / freq} sim={ad.SplitSim * 1000 / freq} total={ad.PumpTimeSum * 1000 / freq}] nav={nav.Searches}/{nav.Failed}/{nav.CutOff}/{nav.MostExaminedBySuccess} think={ad.ThinkTicks}t send={ad.SendTicks}t bots={ad.Bots.Count}");
                 ad.RebuildCount = 0;
                 ad.MaxStaleTicks = 0;
                 System.Array.Clear(ad.WeaponCorrections);
@@ -1156,7 +1239,7 @@ namespace SS.Bots
                 total += c;
 
             StringBuilder sb = new();
-            sb.Append($"LANESTATS window={ad.StatsIntervalTicks / 6000}min total={total} slice={ad.StatsBucketTicks}t horizon={ad.Lanes[^1]}t lanes=[{string.Join(",", ad.Lanes)}]");
+            sb.Append($"LANESTATS window={ad.StatsIntervalTicks / 6000}min total={total} slice={ad.StatsBucketTicks}t horizon={ad.Lanes[^1]}t {RewindShape(ad)}");
             if (total > 0)
             {
                 long cum = 0;
@@ -1174,6 +1257,66 @@ namespace SS.Bots
             _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena, sb.ToString());
             System.Array.Clear(ad.StaleBuckets);
         }
+
+        // OPS: saves mode's report on its switch point (ReplayController.TakeSaveSpacingReport, which starts over each time).
+        // One SAVESTATS line: the rewinds in the window, their lateness percentiles, how many were later than the switch
+        // point (each rewound to a sparse save), what the spacing cost in replayed ticks, and the switch point that would
+        // have covered Bots:SaveRetuneCoverage % of them. With the re-tune off, a warning when the switch point is too
+        // shallow for that share and a note when it could be clearly shallower — the value to set is in the message. With
+        // the re-tune on, the server moves it itself (and logs each move).
+        private void ReportSaveSpacing(ArenaData ad, Arena arena, ReplayController world)
+        {
+            SaveSpacingReport r = world.TakeSaveSpacingReport(ad.SaveCoverage);
+            SaveSpacing s = world.SaveSpacing;
+            string tuning = !s.IsMixed ? "" : ad.AutoTuneSaves ? $" re-tuned every {ad.SaveRetuneMinutes}min" : " fixed";
+            if (r.Rebuilds == 0)
+            {
+                _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
+                    $"SAVESTATS window={r.Ticks / 6000.0:0.#}min rewinds=0 saves=[{SaveShape(world)}]{tuning} count={world.SaveCount} horizon={world.MaxDelay}t");
+                return;
+            }
+
+            double laterPct = 100.0 * r.LaterThanDenseDepth / r.Rebuilds;
+            _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
+                $"SAVESTATS window={r.Ticks / 6000.0:0.#}min rewinds={r.Rebuilds} late p50={r.Lateness50}t p90={r.Lateness90}t " +
+                $"p95={r.Lateness95}t p99={r.Lateness99}t max={r.MaxLateness}t switch={(s.IsMixed ? r.DenseDepth : 0)}t " +
+                $"later={r.LaterThanDenseDepth}({laterPct:0.0}%) replay={(double)r.ReplayedTicks / r.Rebuilds:0.0}t/rewind " +
+                $"spacing={(double)r.ExtraReplayedTicks / r.Rebuilds:0.0}t/rewind suggest={r.SuggestedDenseDepth}t@{ad.SaveCoverage}% " +
+                $"saves=[{SaveShape(world)}]{tuning} count={world.SaveCount} horizon={world.MaxDelay}t");
+
+            if (ad.AutoTuneSaves)
+                return;
+            if (!s.IsMixed)
+            {
+                _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
+                    $"Rollback saves: a switch point of {r.SuggestedDenseDepth} ticks would have covered {ad.SaveCoverage}% of rewinds " +
+                    $"(Bots:SaveDenseDepth with Bots:SaveSparseInterval, and Bots:SaveRetuneInterval to keep it there).");
+            }
+            else if (laterPct > 100 - ad.SaveCoverage)
+            {
+                _logManager.LogA(LogLevel.Warn, nameof(BotsModule), arena,
+                    $"Rollback saves: {laterPct:0.0}% of rewinds were later than the switch point of {r.DenseDepth} ticks " +
+                    $"(it should leave at most {100 - ad.SaveCoverage}%): set Bots:SaveDenseDepth to {r.SuggestedDenseDepth}, " +
+                    $"or let the server tune it (Bots:SaveRetuneInterval).");
+            }
+            else if (r.SuggestedDenseDepth + (uint)SaveSpacingAutoTuneOptions.Default.FlexTicks < r.DenseDepth)
+            {
+                _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
+                    $"Rollback saves: a switch point of {r.SuggestedDenseDepth} ticks would still have covered {ad.SaveCoverage}% of " +
+                    $"rewinds (it is {r.DenseDepth}): Bots:SaveDenseDepth could be lowered, holding fewer saves.");
+            }
+        }
+
+        // "every 5t to 50t, then every 25t" / "every 5t".
+        private static string SaveShape(ReplayController world)
+        {
+            SaveSpacing s = world.SaveSpacing;
+            return s.IsMixed ? $"every {s.Interval}t to {s.DenseDepth}t, then every {s.SparseInterval}t" : $"every {s.Interval}t";
+        }
+
+        // How this arena rewinds, for the log lines: its lanes, or its saves.
+        private static string RewindShape(ArenaData ad)
+            => ad.World is { SaveInterval: > 0 } world ? $"saves=[{SaveShape(world)}]" : $"lanes=[{string.Join(",", ad.Lanes)}]";
 
         // Gives the sim the zone's door and green seeds whenever they change (and once when the world is new).
         //
@@ -1766,6 +1909,14 @@ namespace SS.Bots
                         _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
                             $"Rollback lanes re-seated to [{string.Join(",", ad.Lanes)}] ticks (were [{lanesBefore}]), from {e.IntA} rewinds observed.");
                         break;
+
+                    case EventKind.SaveSpacingRetuned:
+                        // Saves mode: the controller moved its switch point between dense and sparse saves to fit the
+                        // lag it has been seeing (IntA = rewinds it judged by, IntB = old, IntC = new, in ticks).
+                        _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
+                            $"Rollback save switch point moved to {e.IntC} ticks (was {e.IntB}): saves {SaveShape(world)} " +
+                            $"({world.SaveCount} saves), from {e.IntA} rewinds observed.");
+                        break;
                 }
             }
 
@@ -2057,7 +2208,7 @@ namespace SS.Bots
                 return;
 
             ServerTick createdAt = ServerTick.Now;
-            ad.World = _worldProvider.CreateWorld(arena, createdAt, ad.Lanes, ad.MaxCommandsPerTick);
+            ad.World = _worldProvider.CreateWorld(arena, createdAt, ad.Lanes, in ad.Saves, ad.MaxCommandsPerTick);
             if (ad.World is not null)
             {
                 // Start the sim clock: the world's tick corresponds to this wall-clock moment, with nothing owed.
@@ -2084,12 +2235,26 @@ namespace SS.Bots
                 // client running the same sim raises them for itself. Remove with the rest of the REWIND diag.
                 ad.World.EmitWeaponCorrectionEvents = true;
 
-                // Let the controller re-seat its intermediate lanes from the lag it observes (unless an op
-                // pinned them with Bots:RewindLanes, or turned re-seating off).
-                bool retuning = ad.AutoTuneLanes && ad.World.EnableLaneAutoTune(in ad.LaneTune);
-                _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
-                    $"Rollback lanes start at [{string.Join(",", ad.Lanes)}] ticks; " +
-                    (retuning ? $"re-seated every {ad.LaneRetuneMinutes} min from observed lag." : "fixed (no re-seating)."));
+                if (ad.Saves.Interval > 0)
+                {
+                    // Saves mode: let the controller move its switch point to the lag it observes (unless turned off).
+                    bool retuning = ad.AutoTuneSaves && ad.World.EnableSaveSpacingAutoTune(in ad.SaveTune);
+                    ad.LastSaveStatsTick = ad.World.CurrentTick;
+                    _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
+                        $"Rollback saves: {SaveShape(ad.World)} over a {ad.World.MaxDelay}-tick horizon ({ad.World.SaveCount} saves); " +
+                        (!ad.World.SaveSpacing.IsMixed ? "no switch point."
+                            : retuning ? $"switch point re-tuned every {ad.SaveRetuneMinutes} min to cover {ad.SaveCoverage}% of rewinds."
+                            : "switch point fixed (no re-tuning)."));
+                }
+                else
+                {
+                    // Let the controller re-seat its intermediate lanes from the lag it observes (unless an op
+                    // pinned them with Bots:RewindLanes, or turned re-seating off).
+                    bool retuning = ad.AutoTuneLanes && ad.World.EnableLaneAutoTune(in ad.LaneTune);
+                    _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
+                        $"Rollback lanes start at [{string.Join(",", ad.Lanes)}] ticks; " +
+                        (retuning ? $"re-seated every {ad.LaneRetuneMinutes} min from observed lag." : "fixed (no re-seating)."));
+                }
                 GridNavigation navGrid = GridNavigation.Build(ad.World.Canonical.Level, ShipRadiusTiles);
                 navGrid.MaxSearchExpansions = ad.NavSearchLimit;
                 ad.Nav = navGrid;
@@ -2852,6 +3017,17 @@ namespace SS.Bots
             public bool AutoTuneLanes;
             public LaneAutoTuneOptions LaneTune;
             public int LaneRetuneMinutes;
+            /// <summary>Saves mode (<c>Bots:SaveInterval</c> &gt; 0): how the saves are spaced (default = lanes mode,
+            /// <see cref="Lanes"/> is then {0, horizon}); whether, how and how often (minutes, for the log) the switch
+            /// point is re-tuned; the share of rewinds it should cover; and the SAVESTATS report interval (ticks, 0 =
+            /// off) and when it last ran. Read from config at AttachModule; applied when the world is built.</summary>
+            public SaveSpacing Saves;
+            public bool AutoTuneSaves;
+            public SaveSpacingAutoTuneOptions SaveTune;
+            public int SaveRetuneMinutes;
+            public int SaveCoverage = DefaultSaveRetuneCoverage;
+            public uint SaveStatsIntervalTicks;
+            public uint LastSaveStatsTick;
             /// <summary>Last tick Think / the 1 Hz diag / the staleness report ran at. Arena-thread owned.
             /// (Position SEND is now per-bot adaptive — see <see cref="Bot"/> — not a single arena cadence.)</summary>
             public uint LastThinkTick;

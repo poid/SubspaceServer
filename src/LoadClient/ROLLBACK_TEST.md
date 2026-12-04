@@ -121,6 +121,13 @@ the clients, and wait a minute.
   `Lag:PingToSpec` + `RewindHorizonMargin`) and let the auto-tune place the rest.
 - `IntermediateLanes` (0-3, default 2), `LaneRetuneInterval` (min, default 10, 0 = off),
   `LaneRetuneFlex` / `LaneRetuneMargin` (ticks, default 3) — the auto-tune.
+- `SaveInterval` (ticks, default 0 = lanes) — saves mode instead: one sim advanced per tick, late packets
+  rewound to saves of it, over the same horizon (lane count and re-seating then do not apply). With
+  `SaveDenseDepth` (the switch point, default 50), `SaveSparseInterval` (default 25), `SaveRetuneInterval`
+  (min, default 10, 0 = off), `SaveRetuneCoverage` (%, default 95) and `SaveStatsInterval` (min, default 10:
+  the `SAVESTATS` line — rewind lateness percentiles, the share later than the switch point, the replay the
+  spacing cost, and the switch point that would have covered the coverage share). Compare a run with
+  `SaveInterval = 5` against lanes: same `REWIND` counts, lower `sim=` ms/s.
 - `MaxCommandsPerTick` (default 128) — sizes the sim's command buffer. About 2 per steering bot; raise it
   for big bot counts (200 bots needs ~450) or whenever `refused/s` is not 0.
 - `SimPumpInterval`, `ThinkInterval`, `SendInterval` (ms) — the three cadences.

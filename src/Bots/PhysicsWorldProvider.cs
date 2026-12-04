@@ -39,7 +39,7 @@ namespace SS.Bots
             _logManager = logManager;
         }
 
-        public ReplayController? CreateWorld(Arena arena, uint currentTick, uint[] rewindLanes, int maxCommandsPerTick)
+        public ReplayController? CreateWorld(Arena arena, uint currentTick, uint[] rewindLanes, in SaveSpacing saves, int maxCommandsPerTick)
         {
             // 1. Raw client settings -> QS GameSettings (the Continuum 1428-byte settings format).
             int required = S2C_ClientSettings.Length;
@@ -85,22 +85,31 @@ namespace SS.Bots
             //    70-tick horizon the default is full with 2-3 steering bots, and a full buffer refuses
             //    everything: bot steering and real-player packets alike. So: commands per tick x the ticks the
             //    deepest lane keeps them, with a quarter spare for bursts.
+            //
+            //    Saves mode (saves.Interval > 0) rewinds over the same horizon to saves of the live sim instead of
+            //    lanes. A tick's commands are kept until the oldest save a rewind may start from has passed it, which
+            //    trails the horizon by up to a save interval — the sparse one with a switch point.
             uint horizon = 0;
             foreach (uint lane in rewindLanes)
                 horizon = Math.Max(horizon, lane);
+            uint kept = horizon;
+            if (saves.Interval > 0)
+                kept += saves.IsMixed ? (saves.SparseInterval + saves.Interval - 1) / saves.Interval * saves.Interval : saves.Interval;
 
             WorldStateConfig defaults = WorldStateConfig.Default;
-            long wanted = (long)maxCommandsPerTick * (horizon + 2) * 5 / 4;
+            long wanted = (long)maxCommandsPerTick * (kept + 2) * 5 / 4;
             int pendingCommands = (int)Math.Clamp(wanted, defaults.MaxPendingCommands, 1 << 20);
 
             WorldStateConfig config = new(
                 defaults.MaxShips, defaults.MaxWeapons, defaults.MaxBalls, defaults.MaxBricks, defaults.MaxFlags,
                 defaults.MaxPrizes, pendingCommands, defaults.MaxEventsPerTick);
-            ReplayController controller = new(currentTick, rewindLanes, in config);
+            ReplayController controller = saves.Interval > 0 && horizon > 0
+                ? new(currentTick, horizon, in saves, in config)
+                : new(currentTick, rewindLanes, in config);
             controller.Configure(level, gameSettings);
 
             _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
-                $"Physics world configured for bots (command buffer: {pendingCommands} per lane, for {maxCommandsPerTick} commands/tick over a {horizon}-tick horizon).");
+                $"Physics world configured for bots (command buffer: {pendingCommands}, for {maxCommandsPerTick} commands/tick over {kept} ticks: a {horizon}-tick horizon{(saves.Interval > 0 ? ", saves mode" : "")}).");
             return controller;
         }
 
