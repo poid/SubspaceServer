@@ -152,6 +152,9 @@ namespace SS.Bots
         /// long one that stalls everything queued behind it on the arena thread.</summary>
         private const int MaxCatchUpFactor = 4;
 
+        // DIAG (temporary): the BOTCOMBAT line's window, in sim ticks (one minute).
+        private const uint CombatReportTicks = 6000;
+
         /// <summary>How far (ticks) the sim may fall behind the wall clock before the backlog is written
         /// off instead of repaid. Only reached when the sim cannot run in real time at all; without it the
         /// backlog would grow without bound and every pump would be a maximum-size one forever.</summary>
@@ -772,24 +775,56 @@ namespace SS.Bots
                 splitMark = afterThink;
             }
 
-            // ---- SIM pump: steer each bot every tick (rate-limited turn + thrust → real ship motion), apply
-            //      each bot's one-shot action (fire / kick) ONCE per decision, and advance the sim a tick at a
-            //      time (so the event collector sees every tick's combat events). ----
+            // ---- SIM pump: steer each bot every tick (rate-limited turn + thrust → real ship motion) — from a
+            //      per-tick brain's Control, else from the decision held since Think — fire guns and bombs on any
+            //      tick a per-tick brain asks, apply the other one-shot actions (items, kick) ONCE per decision, and
+            //      advance the sim a tick at a time (so the event collector sees every tick's combat events). ----
             for (int sub = 0; sub < steps; sub++)
             {
                 uint cmdTick = world.CurrentTick + 1;
                 foreach (Bot bot in ad.Bots)
                 {
-                    if (bot.IsDead)
-                        continue; // don't steer or fire a corpse (fixes phantom rapid-fire after death)
+                    // Dead or entering, read every tick rather than at the last Think, so a bot killed part way
+                    // through a decision stops at once: don't steer or fire a corpse (fixes phantom rapid-fire
+                    // after death).
+                    ref readonly ShipState simShip = ref world.Canonical.Ships[bot.ShipSlot];
+                    bool dead = simShip.DeathRemainingTimer > 0 || simShip.EnterDelayRemaining > 0;
+                    ITickControlledBrain? controlled = bot.Brain as ITickControlledBrain;
+                    if (dead)
+                    {
+                        bot.IsDead = true;
+                        continue;
+                    }
+                    if (bot.IsDead && controlled is null)
+                        continue; // back in play, but a Think-only brain has no decision until its next Think
+                    bot.IsDead = false;
 
+                    // A per-tick brain works out this tick's input from fresh state (target, facing) — Think chose
+                    // the action, Control runs it. Any other brain's decision is held from its last Think.
                     BotDecision d = bot.Decision;
+                    if (controlled is not null)
+                    {
+                        BotContext context = new()
+                        {
+                            World = world,
+                            Navigation = ad.Nav!, // non-null whenever World is (both built in EnsureWorld)
+                            ShipSlot = bot.ShipSlot,
+                            SelfId = new ID(bot.Player.Id),
+                            CurrentTick = world.CurrentTick,
+                            Agent = bot.Nav,
+                            Ball = bot.Ball, // as built at the last Think
+                        };
+                        long controlStart = Stopwatch.GetTimestamp();
+                        d = controlled.Control(in context);
+                        ad.SplitControl += Stopwatch.GetTimestamp() - controlStart;
+                    }
 
-                    // A fresh decision to kick replaces (or cancels) the one being lined up.
+                    // A fresh decision to kick replaces (or cancels) the one being lined up. Latched from the
+                    // decision Think made, once, whatever the per-tick input says.
                     if (bot.NewDecisionPending && sub == 0)
                     {
-                        bot.KickPending = d.BallAction == BallIntent.Fire;
-                        bot.KickTarget = d.BallTarget;
+                        bot.KickPending = bot.Decision.BallAction == BallIntent.Fire;
+                        bot.KickTarget = bot.Decision.BallTarget;
                         bot.KickDeadline = cmdTick + MaxKickAlignTicks;
                     }
 
@@ -814,14 +849,22 @@ namespace SS.Bots
                             AfterburnerOn = d.AfterburnerOn,
                         });
 
-                    // The fire key, once per decision, on the FIRST pump tick after a new Think — NOT every tick
-                    // (the engine's fire delay still governs the real cadence). The sim runs the key as the bot's
-                    // client would; if the shot goes out it says so (FireCommitted), and CaptureBotFires records
-                    // what the weapon packet has to carry.
+                    // The fire key. The sim runs it as the bot's client would (fire delay, energy, safe zone); if
+                    // the shot goes out it says so (FireCommitted), and CaptureBotFires records what the weapon
+                    // packet has to carry.
+                    //  - A per-tick brain's guns and bombs: on every tick its input asks. It asks only when the
+                    //    shot would hit (EngageEnemy), so this is the whole point of controlling per tick.
+                    //  - Everything else — repel, burst, thor, decoy, the other items, and every key of a
+                    //    Think-only brain: ONCE per decision, on the first pump tick after a new Think. An item
+                    //    pressed every tick would empty the inventory in a second (a repel's reason to fire
+                    //    stays true until the enemy has moved off).
+                    if (controlled is not null && IsGunOrBomb(d.Fire))
+                        world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, d.Fire));
                     if (bot.NewDecisionPending && sub == 0)
                     {
-                        if (d.Fire != WeaponTypes.None)
-                            world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, d.Fire));
+                        WeaponTypes oneShot = bot.Decision.Fire;
+                        if (oneShot != WeaponTypes.None && (controlled is null || !IsGunOrBomb(oneShot)))
+                            world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, oneShot));
                         bot.NewDecisionPending = false;
                     }
                 }
@@ -932,6 +975,14 @@ namespace SS.Bots
                 ReportStaleHistogram(ad, arena);
             }
 
+            // ---- DIAG (temporary): how the bots fought over the last minute — to compare brains, difficulty and
+            //      tuning (shots, hit rate, kills, deaths, energy per kill). ----
+            if (world.CurrentTick - ad.LastCombatReportTick >= CombatReportTicks)
+            {
+                ad.LastCombatReportTick = world.CurrentTick;
+                ReportBotCombat(ad, arena);
+            }
+
             // ---- Saves mode: how late the rewinds were, against the switch point (Bots:SaveStatsInterval). ----
             if (ad.SaveStatsIntervalTicks > 0 && world.CurrentTick - ad.LastSaveStatsTick >= ad.SaveStatsIntervalTicks)
             {
@@ -963,7 +1014,7 @@ namespace SS.Bots
                 // search limit / the most tiles a SUCCESSFUL search examined (vs GridNavigation.MaxSearchExpansions).
                 NavSearchStats nav = ad.Nav is GridNavigation grid ? grid.TakeSearchStats() : default;
                 _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
-                    $"REWIND rebuilds/s={ad.RebuildCount} refused/s={ad.RefusedLastSecond} maxLate={ad.MaxStaleTicks}t ({ad.MaxStaleTicks * 10}ms) {RewindShape(ad)} pump={ad.PumpSamples}x{stepsAvg:0.0}t/{pumpAvgUs}us avg/{pumpMaxUs}us max behind={ad.TickDebt}t skipped={ad.SkippedTotal}t bricks={world.Canonical.ActiveBrickCount} wpnFix[players +{ad.WeaponCorrections[0]}/-{ad.WeaponCorrections[1]}/~{ad.WeaponCorrections[2]} bots +{ad.WeaponCorrections[3]}/-{ad.WeaponCorrections[4]}/~{ad.WeaponCorrections[5]}] ms/s[drain={ad.SplitDrain * 1000 / freq} think={ad.SplitThink * 1000 / freq} sim={ad.SplitSim * 1000 / freq} total={ad.PumpTimeSum * 1000 / freq}] nav={nav.Searches}/{nav.Failed}/{nav.CutOff}/{nav.MostExaminedBySuccess} think={ad.ThinkTicks}t send={ad.SendTicks}t bots={ad.Bots.Count}");
+                    $"REWIND rebuilds/s={ad.RebuildCount} refused/s={ad.RefusedLastSecond} maxLate={ad.MaxStaleTicks}t ({ad.MaxStaleTicks * 10}ms) {RewindShape(ad)} pump={ad.PumpSamples}x{stepsAvg:0.0}t/{pumpAvgUs}us avg/{pumpMaxUs}us max behind={ad.TickDebt}t skipped={ad.SkippedTotal}t bricks={world.Canonical.ActiveBrickCount} wpnFix[players +{ad.WeaponCorrections[0]}/-{ad.WeaponCorrections[1]}/~{ad.WeaponCorrections[2]} bots +{ad.WeaponCorrections[3]}/-{ad.WeaponCorrections[4]}/~{ad.WeaponCorrections[5]}] ms/s[drain={ad.SplitDrain * 1000 / freq} think={ad.SplitThink * 1000 / freq} ctrl={ad.SplitControl * 1000 / freq} sim={ad.SplitSim * 1000 / freq} total={ad.PumpTimeSum * 1000 / freq}] nav={nav.Searches}/{nav.Failed}/{nav.CutOff}/{nav.MostExaminedBySuccess} think={ad.ThinkTicks}t send={ad.SendTicks}t bots={ad.Bots.Count}");
                 ad.RebuildCount = 0;
                 ad.MaxStaleTicks = 0;
                 System.Array.Clear(ad.WeaponCorrections);
@@ -971,7 +1022,7 @@ namespace SS.Bots
                 ad.PumpTimeMax = 0;
                 ad.PumpSamples = 0;
                 ad.StepsSum = 0;
-                ad.SplitDrain = ad.SplitThink = ad.SplitSim = 0;
+                ad.SplitDrain = ad.SplitThink = ad.SplitSim = ad.SplitControl = 0;
 
                 // The per-bot CBT/DMG/NAV/MAP dump is for debugging a handful of bots — it's heavy (MAP alone
                 // is 9 lines × bots) and would swamp + skew a load test, so skip it past a small count. The
@@ -1145,6 +1196,7 @@ namespace SS.Bots
                     Agent = bot.Nav,
                     Ball = haveBall ? BuildBallView(bot, world, ad.SimBallSlot, in serverBall) : default,
                 };
+                bot.Ball = context.Ball; // reused by the per-tick Control calls until the next Think
                 bot.Decision = bot.Brain.Think(in context);
                 bot.NewDecisionPending = true; // one-shot actions (fire / kick) consumed by the next pump
             }
@@ -1194,11 +1246,37 @@ namespace SS.Bots
             _game.FakePosition(bot.Player, ref pos, ref extra);
         }
 
+        // The keys a per-tick brain may press on any tick: the guns and bombs, whose real rate the sim's fire delay
+        // and energy govern. Every other key (items) is pressed once per decision.
+        private static bool IsGunOrBomb(WeaponTypes weapon)
+            => weapon is WeaponTypes.Bullet or WeaponTypes.BouncingBullet or WeaponTypes.Bomb or WeaponTypes.ProximityBomb;
+
+        // DIAG (temporary): one BOTCOMBAT line for the window just ended, then a fresh window. hit% = hits per shot
+        // (a bomb whose blast reaches two ships counts twice); per bot-min divides by the bots now in the arena;
+        // energy/kill = the energy all bot shots cost ÷ bot kills.
+        private void ReportBotCombat(ArenaData ad, Arena arena)
+        {
+            BotCombatStats c = ad.Combat;
+            double minutes = CombatReportTicks / 6000.0;
+            int bots = Math.Max(1, ad.Bots.Count);
+            string bulletRate = c.BulletShots > 0 ? $"{100.0 * c.BulletHits / c.BulletShots:0.0}%" : "-";
+            string bombRate = c.BombShots > 0 ? $"{100.0 * c.BombHits / c.BombShots:0.0}%" : "-";
+            string energyPerKill = c.Kills > 0 ? $"{c.EnergySpent1000 / 1000 / c.Kills}" : "-";
+            _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
+                $"BOTCOMBAT window={CombatReportTicks / 100}s bots={ad.Bots.Count} " +
+                $"bullets={c.BulletShots} hit={c.BulletHits} ({bulletRate}) bombs={c.BombShots} hit={c.BombHits} ({bombRate}) other={c.OtherShots} " +
+                $"kills={c.Kills} deaths={c.Deaths} per bot-min: kills={c.Kills / minutes / bots:0.00} deaths={c.Deaths / minutes / bots:0.00} " +
+                $"energy/kill={energyPerKill}");
+            ad.Combat = default;
+        }
+
         // Looks at the events of the tick just run for shots fired by bots (FireCommitted: the bot's fire key
         // went through). The weapon packet has to describe the ship as it was on that tick — what Continuum's
         // client would have sent then — and only this tick's snapshot still has that, so it is copied now. The
-        // packet itself goes out at the end of the pump. Runs on the arena thread, inside the pump.
-        private static void CaptureBotFires(ArenaData ad, ReplayController world, int firstEvent)
+        // packet itself goes out at the end of the pump — unless the bot fires again within the same pump (a per-tick
+        // brain can, when the pump runs more ticks than the fire delay), in which case the earlier shot goes out
+        // now so it is not overwritten. Runs on the arena thread, inside the pump.
+        private void CaptureBotFires(ArenaData ad, ReplayController world, int firstEvent)
         {
             PhysicsEventCollector? collector = ad.EventCollector;
             if (collector is null)
@@ -1215,9 +1293,22 @@ namespace SS.Bots
                 if (shooter is null)
                     continue;
 
+                // DIAG (temporary): the BOTCOMBAT line's shots and the energy they cost.
+                WeaponTypes firedType = (WeaponTypes)(e.IntA & 0x1F); // the weapon word's type bits
+                if (firedType is WeaponTypes.Bullet or WeaponTypes.BouncingBullet)
+                    ad.Combat.BulletShots++;
+                else if (firedType is WeaponTypes.Bomb or WeaponTypes.ProximityBomb or WeaponTypes.Thor)
+                    ad.Combat.BombShots++;
+                else
+                    ad.Combat.OtherShots++;
+                ad.Combat.EnergySpent1000 += world.Canonical.GetFireEnergyCost1000(shooter.ShipSlot, firedType);
+
                 ref readonly ShipState ship = ref world.Canonical.Ships[shooter.ShipSlot];
                 if (ship.ReportAttachTick != 0)
                     continue; // Continuum sends nothing on the tick it attaches, and never advertises a shot fired then
+
+                if (shooter.FiredThisTick)
+                    SendBot(ad, shooter, world, weapon: true); // the earlier shot of this pump, before it is replaced
 
                 shooter.FireShip = ship;
                 shooter.FireWord = (ushort)e.IntA;
@@ -1793,6 +1884,12 @@ namespace SS.Bots
                     case EventKind.PlayerDied:
                         // The dying client's death report (IntC = the bounty it died with). Delivered once per death,
                         // including one a rollback turned up after the fact.
+                        // DIAG (temporary): BOTCOMBAT kills and deaths, as the sim saw them (a real player's own
+                        // client has the last word on its death).
+                        if (e.SecondaryId.Int != e.PrimaryId.Int && FindBot(ad, e.SecondaryId.Int) is not null)
+                            ad.Combat.Kills++;
+                        if (FindBot(ad, e.PrimaryId.Int) is not null)
+                            ad.Combat.Deaths++;
                         HandleDeath(ad, arena, world, e.PrimaryId.Int, e.SecondaryId.Int);
                         break;
 
@@ -1860,6 +1957,15 @@ namespace SS.Bots
                         // the nearby ship, our blast didn't include it.
                         _logManager.LogM(LogLevel.Info, nameof(BotsModule),
                             $"HIT victim={e.PrimaryId.Int} firer={e.SecondaryId.Int} wpn={(WeaponTypes)e.IntA} dmg1000={e.IntB}");
+                        // DIAG (temporary): BOTCOMBAT hits — damage a bot's weapon did (a bomb counts once per ship
+                        // its blast reaches).
+                        if (FindBot(ad, e.SecondaryId.Int) is not null)
+                        {
+                            if ((WeaponTypes)e.IntA is WeaponTypes.Bullet or WeaponTypes.BouncingBullet)
+                                ad.Combat.BulletHits++;
+                            else if ((WeaponTypes)e.IntA is WeaponTypes.Bomb or WeaponTypes.ProximityBomb or WeaponTypes.Thor)
+                                ad.Combat.BombHits++;
+                        }
                         break;
 
                     case EventKind.BombExploded:
@@ -2772,7 +2878,8 @@ namespace SS.Bots
             public required IBotBrain Brain;
             public readonly NavAgent Nav = new(); // per-bot path follower
             public BotDecision Decision; // current intent (held between Think updates, executed each sim-pump)
-            public bool IsDead;          // sim ship is in its death/enter-delay window
+            public BallView Ball;        // the ball situation built at the last Think, for per-tick Control
+            public bool IsDead;          // sim ship is in its death/enter-delay window (re-read every pump tick)
             // Set when Think produces a fresh Decision; consumed on the next sim-pump so a one-shot action
             // (weapon fire, ball kick) happens ONCE per decision, not once per pump. The engine's fire delay
             // still governs the real cadence.
@@ -2852,6 +2959,17 @@ namespace SS.Bots
                 Freq = freq;
                 Packet = packet;
             }
+        }
+
+        /// <summary>DIAG (temporary): the bots' fighting over one report window, to compare brains and settings:
+        /// shots that went out (FireCommitted), hits (WeaponHit by a bot's weapon; a bomb counts each ship its blast
+        /// reaches), kills and deaths of bots as the sim saw them, and the energy their shots cost.</summary>
+        private struct BotCombatStats
+        {
+            public int BulletShots, BombShots, OtherShots;
+            public int BulletHits, BombHits;
+            public int Kills, Deaths;
+            public long EnergySpent1000;
         }
 
         private sealed class ArenaData : IResettable
@@ -2997,8 +3115,13 @@ namespace SS.Bots
 
             /// <summary>DIAG/PERF (temporary): where the pump's time went over the last report window, in
             /// Stopwatch ticks — draining inputs, the AI/nav Think, and the sim's own Tick calls. What is left
-            /// of PumpTimeSum is steering, events and sends.</summary>
-            public long SplitDrain, SplitThink, SplitSim;
+            /// of PumpTimeSum is steering, events and sends. SplitControl is the per-tick brains' Control calls
+            /// (part of the steering).</summary>
+            public long SplitDrain, SplitThink, SplitSim, SplitControl;
+
+            /// <summary>DIAG (temporary): how the bots fought over the last BOTCOMBAT window.</summary>
+            public BotCombatStats Combat;
+            public uint LastCombatReportTick;
 
             // ---- Decoupled cadences (the 3-way split), in sim ticks. Read from [Bots] config at AttachModule. ----
             /// <summary>Sim ticks advanced per sim-pump (= SimPumpInterval / 10 ms).</summary>
@@ -3092,6 +3215,9 @@ namespace SS.Bots
                 PumpTimeSum = 0;
                 PumpTimeMax = 0;
                 PumpSamples = 0;
+                SplitDrain = SplitThink = SplitSim = SplitControl = 0;
+                Combat = default;
+                LastCombatReportTick = 0;
                 LastThinkTick = 0;
                 LastDiagTick = 0;
                 LastStatsTick = 0;
