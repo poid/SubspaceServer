@@ -1,7 +1,26 @@
 # Bots: per-tick control and hit-checked fire — design draft
 
-Status: steps 1–3 of §5 built (physics query committed; QS.Bots per-tick control, the pursuit fix and the
-server pump uncommitted; not yet validated live). Pursuit was also changed: `PursueEnemy` steers its velocity
+Status: steps 1–3 of §5 committed, not yet validated live. Step 4 so far is offline only (bot-vs-bot duels): a
+wider shot margin always lost (wasted energy), so Hard's is 0 and the margin is now a handicap for Easy and Medium;
+the reaction delay barely matters against bots, which don't dodge, and needs tuning against people. Combat bots
+with no enemy in radar now head for the middle of the map (`SeekCentre`), so Easy bots (30-tile radar) find
+fights. The bomb roll never fired (its low-bit hash never hits 0 on 10-tick decision spacing).
+Item 4 built (uncommitted): physics `TryEstimateIncomingDamage` (enemy fire on its way to a ship, swept against the
+contact box at whole ticks, walls, alive time, one pellet per volley; matches the sim on 1000 random shots); bots
+refresh it every tick, dodge off its line once it reaches the profile's `DodgeDamageFraction` of max energy (or is
+lethal) for `ReactionTicks`, repel only fire that would kill within 25 ticks (one item per decision, via
+`ITickControlledBrain.Decisions`). In bot duels dodging and repels win (Medium +19% and +38% kills).
+Weapon choice (uncommitted) replaced the bomb rules: each bot's `WeaponPlan` rates its gun and bomb keys once per
+settings change (`WorldState.SettingsVersion`, `TryGetFireProfile`) and ship upgrade, by what a key gains on the enemy
+per tick — damage × chance to connect, less its own energy cost (energy is life) — and leads with the better one; the
+other key fills in, and a finishing bomb goes out, only when that shot gains more than the lead would in the time it
+holds the keys. The chance to connect is worked out per shot (flight time vs how far the target thrusts clear after a
+20-tick reaction) and scaled by each bot's `HitRecord` of expected vs actual hits, which the pump feeds from
+FireCommitted and WeaponHit (shrapnel and burst pellets left out via the hit's new `IntC` word); BOTCOMBAT prints the
+bots' mean record as `odds gun/bomb`. Bot duels: no-guns, costly-bullet and strong-bomb zones now win, the default zone
+is level with bullets only; the record changes little against bots (worked-out chances alone score the same), so its
+value has to be shown against people.
+Item 3's recharge and rush rules lost or did nothing against non-dodging bots. Pursuit was also changed: `PursueEnemy` steers its velocity
 (`BotSkills.Pursue`) because nose-pointing pursuit at top speed circled forever. Step 2
 needed two more physics helpers: `TryPredictShotHit` against a caller-given target position/velocity (for the
 reaction delay) and `GetFireEnergyCost1000` (the exact fire cost), plus an O(1) `ReplayController.TryGetShipSlot`.
@@ -124,7 +143,7 @@ Deciding less often no longer slows the aim, so difficulty moves to these knobs:
 | `ReactionHeartbeats` (kept) | 4 | 2 | 1 | How often the bot picks a new action |
 | `ReactionTicks` (new) | 25 | 12 | 5 | How old the target state the controller sees is |
 | `AimErrorPositions` (kept) | 3 | 1 | 0 | Now held for a whole decision |
-| `ShotMarginMaxPx` (new) | 40 | 24 | 16 | Box widening at full energy; shrinks to 0 at empty |
+| `ShotMarginMaxPx` (new) | 40 | 24 | 0 | Box widening at full energy; shrinks to 0 at empty |
 | `FireAlignTolerance` | — | — | — | Removed: the hit check replaces it |
 
 **Reaction delay.** Each bot keeps a ring of its target's (position, velocity) for the last 32 ticks,

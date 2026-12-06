@@ -854,16 +854,25 @@ namespace SS.Bots
                     // packet has to carry.
                     //  - A per-tick brain's guns and bombs: on every tick its input asks. It asks only when the
                     //    shot would hit (EngageEnemy), so this is the whole point of controlling per tick.
-                    //  - Everything else — repel, burst, thor, decoy, the other items, and every key of a
-                    //    Think-only brain: ONCE per decision, on the first pump tick after a new Think. An item
-                    //    pressed every tick would empty the inventory in a second (a repel's reason to fire
-                    //    stays true until the enemy has moved off).
-                    if (controlled is not null && IsGunOrBomb(d.Fire))
-                        world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, d.Fire));
+                    //  - A per-tick brain's items (repel, burst, thor, decoy, …): the first tick its input asks within
+                    //    each of its decisions (ITickControlledBrain.Decisions), so one that decides part way through
+                    //    a Think window (danger arriving) can still repel. An item pressed every tick would empty the
+                    //    inventory in a second (a repel's reason to fire stays true until the fire has moved off).
+                    //  - Every key of a Think-only brain: ONCE per decision, on the first pump tick after a new Think.
+                    if (controlled is not null && d.Fire != WeaponTypes.None)
+                    {
+                        if (IsGunOrBomb(d.Fire))
+                            world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, d.Fire));
+                        else if (bot.ItemDecision != controlled.Decisions)
+                        {
+                            world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, d.Fire));
+                            bot.ItemDecision = controlled.Decisions;
+                        }
+                    }
                     if (bot.NewDecisionPending && sub == 0)
                     {
                         WeaponTypes oneShot = bot.Decision.Fire;
-                        if (oneShot != WeaponTypes.None && (controlled is null || !IsGunOrBomb(oneShot)))
+                        if (controlled is null && oneShot != WeaponTypes.None)
                             world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, oneShot));
                         bot.NewDecisionPending = false;
                     }
@@ -1262,11 +1271,27 @@ namespace SS.Bots
             string bulletRate = c.BulletShots > 0 ? $"{100.0 * c.BulletHits / c.BulletShots:0.0}%" : "-";
             string bombRate = c.BombShots > 0 ? $"{100.0 * c.BombHits / c.BombShots:0.0}%" : "-";
             string energyPerKill = c.Kills > 0 ? $"{c.EnergySpent1000 / 1000 / c.Kills}" : "-";
+
+            // How the per-tick brains' shots are landing against the worked-out chance (1 = as expected), averaged
+            // over the bots: what they now weigh their gun and bomb keys by.
+            double gunFactor = 0, bombFactor = 0;
+            int recorded = 0;
+            foreach (Bot bot in ad.Bots)
+            {
+                if (bot.Brain is ITickControlledBrain controlled)
+                {
+                    gunFactor += controlled.Hits.Factor(WeaponTypes.Bullet);
+                    bombFactor += controlled.Hits.Factor(WeaponTypes.Bomb);
+                    recorded++;
+                }
+            }
+            string factors = recorded > 0 ? $"{gunFactor / recorded:0.00}/{bombFactor / recorded:0.00}" : "-";
+
             _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena,
                 $"BOTCOMBAT window={CombatReportTicks / 100}s bots={ad.Bots.Count} " +
                 $"bullets={c.BulletShots} hit={c.BulletHits} ({bulletRate}) bombs={c.BombShots} hit={c.BombHits} ({bombRate}) other={c.OtherShots} " +
                 $"kills={c.Kills} deaths={c.Deaths} per bot-min: kills={c.Kills / minutes / bots:0.00} deaths={c.Deaths / minutes / bots:0.00} " +
-                $"energy/kill={energyPerKill}");
+                $"energy/kill={energyPerKill} odds gun/bomb={factors}");
             ad.Combat = default;
         }
 
@@ -1302,6 +1327,10 @@ namespace SS.Bots
                 else
                     ad.Combat.OtherShots++;
                 ad.Combat.EnergySpent1000 += world.Canonical.GetFireEnergyCost1000(shooter.ShipSlot, firedType);
+
+                // The brain's record of its shots, which it weighs its gun and bomb keys by (it ignores other types).
+                if (shooter.Brain is ITickControlledBrain recorded)
+                    recorded.Hits.Fired(firedType);
 
                 ref readonly ShipState ship = ref world.Canonical.Ships[shooter.ShipSlot];
                 if (ship.ReportAttachTick != 0)
@@ -1959,12 +1988,19 @@ namespace SS.Bots
                             $"HIT victim={e.PrimaryId.Int} firer={e.SecondaryId.Int} wpn={(WeaponTypes)e.IntA} dmg1000={e.IntB}");
                         // DIAG (temporary): BOTCOMBAT hits — damage a bot's weapon did (a bomb counts once per ship
                         // its blast reaches).
-                        if (FindBot(ad, e.SecondaryId.Int) is not null)
+                        if (FindBot(ad, e.SecondaryId.Int) is Bot hitter)
                         {
                             if ((WeaponTypes)e.IntA is WeaponTypes.Bullet or WeaponTypes.BouncingBullet)
                                 ad.Combat.BulletHits++;
                             else if ((WeaponTypes)e.IntA is WeaponTypes.Bomb or WeaponTypes.ProximityBomb or WeaponTypes.Thor)
                                 ad.Combat.BombHits++;
+
+                            // The brain's record of its shots: a hit by its own gun or bomb shot on another ship.
+                            // IntC is the word the hit carried: 7 for a burst pellet, 0xF for shrapnel — neither is a
+                            // shot the bot aimed.
+                            if (hitter.Brain is ITickControlledBrain recorded && e.IntC != 7 && e.IntC != 0x0F
+                                && e.PrimaryId.Int != e.SecondaryId.Int)
+                                recorded.Hits.Hit((WeaponTypes)e.IntA);
                         }
                         break;
 
@@ -2884,6 +2920,9 @@ namespace SS.Bots
             // (weapon fire, ball kick) happens ONCE per decision, not once per pump. The engine's fire delay
             // still governs the real cadence.
             public bool NewDecisionPending;
+            // A per-tick brain's decision (ITickControlledBrain.Decisions) whose item key has been pressed: one item
+            // per decision. Starts at a value no brain reports before its first decision.
+            public uint ItemDecision = uint.MaxValue;
 
             // The ship and freq the sim was last given for this bot (at spawn, or by DrainShipChanges), so a server
             // ship/freq change it already has is not applied twice.
