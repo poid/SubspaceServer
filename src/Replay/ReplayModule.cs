@@ -639,17 +639,50 @@ namespace SS.Replay
             if (length == C2S_PositionPacket.Length)
             {
                 // Does not have extra position data.
+                ExtraPositionData none = default;
+                RecordPosition(ad, player, in c2sPosition, in none, false);
+            }
+            else if (length == C2S_PositionPacket.LengthWithExtra)
+            {
+                // Has extra position data.
+                ref readonly ExtraPositionData extra = ref MemoryMarshal.AsRef<ExtraPositionData>(data.Slice(C2S_PositionPacket.Length, ExtraPositionData.Length));
+                RecordPosition(ad, player, in c2sPosition, in extra, true);
+            }
+        }
+
+        /// <summary>
+        /// Records the positions of the server's own players (fake players, such as bots), which never arrive as packets
+        /// for <see cref="Packet_Position"/>: as the game module processed them, with their extra data when they have it,
+        /// so they play back like any client's. Registered only while the arena records; a playback's own fake players
+        /// never reach it, since an arena does not record while it plays back.
+        /// </summary>
+        private void Callback_PlayerPosition(Player player, ref readonly C2S_PositionPacket positionPacket, ref readonly ExtraPositionData extra, bool hasExtraPositionData)
+        {
+            if (player.Type != ClientType.Fake)
+                return; // a client's position is recorded from its packet
+
+            Arena? arena = player.Arena;
+            if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
+                return;
+
+            C2S_PositionPacket c2sPosition = positionPacket;
+            c2sPosition.Type = (byte)C2SPacketType.Position;
+            RecordPosition(ad, player, in c2sPosition, in extra, hasExtraPositionData);
+        }
+
+        // Queues a position event for the recorder (TryEnqueue drops it if the recording has stopped).
+        private void RecordPosition(ArenaData ad, Player player, ref readonly C2S_PositionPacket c2sPosition, ref readonly ExtraPositionData extra, bool hasExtra)
+        {
+            if (!hasExtra)
+            {
                 byte[] buffer = _recordBufferPool.Rent(PositionWrapper.Length);
                 ref PositionWrapper position = ref MemoryMarshal.AsRef<PositionWrapper>(buffer.AsSpan(0, PositionWrapper.Length));
                 position = new(ServerTick.Now, (short)player.Id, in c2sPosition);
                 if (!ad.TryEnqueue(new RecordBuffer(buffer, PositionWrapper.Length)))
                     _recordBufferPool.Return(buffer);
             }
-            else if (length == C2S_PositionPacket.LengthWithExtra)
+            else
             {
-                // Has extra position data.
-                ref readonly ExtraPositionData extra = ref MemoryMarshal.AsRef<ExtraPositionData>(data.Slice(C2S_PositionPacket.Length, ExtraPositionData.Length));
-
                 byte[] buffer = _recordBufferPool.Rent(PositionWithExtraWrapper.Length);
                 ref PositionWithExtraWrapper position = ref MemoryMarshal.AsRef<PositionWithExtraWrapper>(buffer.AsSpan(0, PositionWithExtraWrapper.Length));
                 position = new(ServerTick.Now, (short)player.Id, in c2sPosition, in extra);
@@ -873,6 +906,7 @@ namespace SS.Replay
                 AttachCallback.Register(arena, Callback_Attach);
                 TurretKickoffCallback.Register(arena, Callback_TurretKickoff);
                 C2SLatencyEstimateChangedCallback.Register(arena, Callback_C2SLatencyEstimateChanged);
+                PlayerPositionPacketCallback.Register(arena, Callback_PlayerPosition);
 
                 ad.RecorderTask = Task.Factory.StartNew(
                     () =>
@@ -1100,6 +1134,7 @@ namespace SS.Replay
                 AttachCallback.Unregister(arena, Callback_Attach);
                 TurretKickoffCallback.Unregister(arena, Callback_TurretKickoff);
                 C2SLatencyEstimateChangedCallback.Unregister(arena, Callback_C2SLatencyEstimateChanged);
+                PlayerPositionPacketCallback.Unregister(arena, Callback_PlayerPosition);
 
                 ad.RecorderQueue.CompleteAdding();
                 return true;
