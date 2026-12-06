@@ -2414,14 +2414,31 @@ namespace SS.Bots
             }
         }
 
+        // The bot profile the next token names (easy, medium, hard, or one of the arena's [BotProfile-<name>] sections),
+        // taking the token; otherwise the arena's medium, leaving the token. A built-in profile carries the arena's
+        // changes to it.
+        private BotProfile TakeProfile(Arena arena, ref ReadOnlySpan<char> parms)
+        {
+            ConfigHandle? ch = arena.Cfg;
+            if (ch is null)
+                return BotProfile.Medium;
+            if (BotProfileConfig.TryGet(_configManager, ch, PeekToken(parms), out BotProfile named))
+            {
+                parms = PopToken(parms);
+                return named;
+            }
+            return BotProfileConfig.TryGet(_configManager, ch, "medium", out BotProfile medium) ? medium : BotProfile.Medium;
+        }
+
         private void Command_spawnbot(ReadOnlySpan<char> commandName, ReadOnlySpan<char> parameters, Player player, ITarget target)
         {
             Arena? arena = player.Arena;
             if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
                 return;
 
-            // Usage: ?spawnbot [orbit|straight|combat|ball [easy|medium|hard]] [freq] [name]. Optional brain
-            // selector (then a difficulty for combat/ball), then an optional numeric freq (default 0), then
+            // Usage: ?spawnbot [orbit|straight|combat|ball [<profile>]] [freq] [name]. Optional brain
+            // selector (then a profile for combat/ball: easy, medium, hard, or one the arena's config defines in a
+            // [BotProfile-<name>] section — see BotProfileConfig), then an optional numeric freq (default 0), then
             // the name. "straight" = wall-collision probe; "combat" = Mode 4 fighter; "ball" = Mode 3 soccer
             // (retrieve/carry/score/defend). Spawn bots on different freqs to have them play/fight.
             ReadOnlySpan<char> parms = parameters.Trim();
@@ -2438,28 +2455,14 @@ namespace SS.Bots
             else if (token.Equals("combat", StringComparison.OrdinalIgnoreCase))
             {
                 parms = PopToken(parms);
-
-                // Optional difficulty: easy | medium | hard (default medium).
-                ReadOnlySpan<char> diff = PeekToken(parms);
-                BotProfile profile = BotProfile.Medium;
-                if (diff.Equals("easy", StringComparison.OrdinalIgnoreCase)) { profile = BotProfile.Easy; parms = PopToken(parms); }
-                else if (diff.Equals("medium", StringComparison.OrdinalIgnoreCase)) { profile = BotProfile.Medium; parms = PopToken(parms); }
-                else if (diff.Equals("hard", StringComparison.OrdinalIgnoreCase)) { profile = BotProfile.Hard; parms = PopToken(parms); }
-
+                BotProfile profile = TakeProfile(arena, ref parms);
                 brain = new CombatBrain(profile);
                 brainLabel = $"combat/{profile.Name}";
             }
             else if (token.Equals("ball", StringComparison.OrdinalIgnoreCase))
             {
                 parms = PopToken(parms);
-
-                // Optional difficulty: easy | medium | hard (default medium).
-                ReadOnlySpan<char> diff = PeekToken(parms);
-                BotProfile profile = BotProfile.Medium;
-                if (diff.Equals("easy", StringComparison.OrdinalIgnoreCase)) { profile = BotProfile.Easy; parms = PopToken(parms); }
-                else if (diff.Equals("medium", StringComparison.OrdinalIgnoreCase)) { profile = BotProfile.Medium; parms = PopToken(parms); }
-                else if (diff.Equals("hard", StringComparison.OrdinalIgnoreCase)) { profile = BotProfile.Hard; parms = PopToken(parms); }
-
+                BotProfile profile = TakeProfile(arena, ref parms);
                 brain = new BallBrain(profile);
                 brainLabel = $"ball/{profile.Name}";
             }
@@ -2777,6 +2780,8 @@ namespace SS.Bots
             // not belong on the arena thread. Adding them to the sim and bot list is arena state, so that
             // part is queued to the arena's thread below.
             const ShipType ship = ShipType.Warbird;
+            ReadOnlySpan<char> medium = "medium";
+            BotProfile profile = TakeProfile(arena, ref medium); // the arena's medium
             List<(Player player, short freq, IBotBrain brain)> pending = new(count);
             for (int i = 0; i < count; i++)
             {
@@ -2789,7 +2794,7 @@ namespace SS.Bots
                     break;
 
                 _game.SetShipAndFreq(botPlayer, ship, freq);
-                IBotBrain brain = combat ? new CombatBrain(BotProfile.Medium) : new OrbitBrain();
+                IBotBrain brain = combat ? new CombatBrain(profile) : new OrbitBrain();
                 pending.Add((botPlayer, freq, brain));
             }
 

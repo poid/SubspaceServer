@@ -107,6 +107,31 @@ the engine depending only on the protocol *structs*, not the full networking lib
    `privcmd_foo`.
 5. In-game: `?spawnbot <name>` and `?killbots`.
 
+### Bot profiles
+
+`?spawnbot combat|ball [<profile>] [freq] [name]` takes a profile: the built-in `easy`, `medium` or
+`hard`, or one the arena's config defines. A `[BotProfile-<name>]` section either changes a built-in
+profile (`[BotProfile-medium]`) or, with a `Base` key, defines a new one from a built-in. Only the keys
+listed change; every other setting keeps the base value, and every setting's default is how the bots
+played before it existed. Shares and multipliers are in percent. The full key list is in
+[`BotProfileConfig.cs`](BotProfileConfig.cs).
+
+```ini
+; Spacing from real 4v4 SVS league matches (players hold ~28 tiles and back off as energy drops).
+; Spawn with: ?spawnbot combat league 100 Bot1
+[BotProfile-league]
+Base = hard
+PreferredRange = 28     ; tiles held from the enemy (default 12)
+EngageRange = 40        ; tiles within which it fights rather than closes in (default 24)
+BackOffStart = 60       ; below 60% energy the held range grows...
+BackOffRangeScale = 150 ; ...to 150% of PreferredRange at empty (default 200)
+; Also available, off by default (they lost or made no difference in offline bot-v-bot tests):
+; ValueShots = 1, FreeShotEnergy = 80     hold shots not worth their energy, except near full
+; FinishTargetEnergy = 30, FinishRange = 12  close in on a weakened target
+; JukeTicks = 40, JukeOffset = 6          break the line every 40 ticks
+; HitChanceReaction = 45                  ticks a target takes to start dodging, in hit chances (default 20)
+```
+
 `?spawnbot` will report "no physics world for this arena" only if the client settings can't be read
 (e.g. the arena has none); otherwise a configured world is built on attach and bots simulate.
 
