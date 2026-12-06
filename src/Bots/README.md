@@ -116,21 +116,35 @@ listed change; every other setting keeps the base value, and every setting's def
 played before it existed. Shares and multipliers are in percent. The full key list is in
 [`BotProfileConfig.cs`](BotProfileConfig.cs).
 
+The svs-league settings (`conf/svs-league/svs-league.conf`) define this one, so every arena using them has it.
+Comments must be on their own lines: text after a value is read as part of it.
+
 ```ini
 ; Spacing from real 4v4 SVS league matches (players hold ~28 tiles and back off as energy drops).
 ; Spawn with: ?spawnbot combat league 100 Bot1
+;   PreferredRange     tiles held from the enemy (default 12)
+;   EngageRange        tiles within which it fights rather than closes in (default 24)
+;   BackOffStart       energy % below which the held range grows...
+;   BackOffRangeScale  ...to this % of PreferredRange at empty (default 200)
 [BotProfile-league]
-Base = hard
-PreferredRange = 28     ; tiles held from the enemy (default 12)
-EngageRange = 40        ; tiles within which it fights rather than closes in (default 24)
-BackOffStart = 60       ; below 60% energy the held range grows...
-BackOffRangeScale = 150 ; ...to 150% of PreferredRange at empty (default 200)
+Base=hard
+PreferredRange=28
+EngageRange=40
+BackOffStart=60
+BackOffRangeScale=150
 ; Also available, off by default (they lost or made no difference in offline bot-v-bot tests):
-; ValueShots = 1, FreeShotEnergy = 80     hold shots not worth their energy, except near full
-; FinishTargetEnergy = 30, FinishRange = 12  close in on a weakened target
-; JukeTicks = 40, JukeOffset = 6          break the line every 40 ticks
-; HitChanceReaction = 45                  ticks a target takes to start dodging, in hit chances (default 20)
+;   ValueShots=1 with FreeShotEnergy=80        hold shots not worth their energy, except near full
+;   FinishTargetEnergy=30 with FinishRange=12  close in on a weakened target
+;   JukeTicks=40 with JukeOffset=6             break the line every 40 ticks
+;   HitChanceReaction=45                       ticks a target takes to start dodging, in hit chances (default 20)
 ```
+
+### Recording games with bots
+
+The Replay module records bots like players: their positions, with energy and items, as the game module processed them
+(they never arrive as packets), so a recording plays them back and can be analysed. Players' energy is in a recording
+when their client sends it: in TeamVersus matches it always does (the match asks for it); outside a match only while
+someone who can see energy spectates them, unless the arena sets `Misc:ExtraPositionData=1`.
 
 `?spawnbot` will report "no physics world for this arena" only if the client settings can't be read
 (e.g. the arena has none); otherwise a configured world is built on attach and bots simulate.
