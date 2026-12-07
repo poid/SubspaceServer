@@ -420,6 +420,21 @@ namespace SS.Core.Modules
             NotifyKill(killer, killed, pts, flags, 0);
         }
 
+        void IGame.FakeDeath(Player killed, Player killer, short bounty)
+        {
+            if (killed is null || killer is null)
+                return;
+
+            if (killed.Status != PlayerState.Playing || killer.Status != PlayerState.Playing)
+                return;
+
+            Arena? arena = killed.Arena;
+            if (arena is null || killer.Arena != arena || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
+                return;
+
+            ProcessDeath(arena, ad, killed, killer, bounty);
+        }
+
         double IGame.GetIgnoreWeapons(Player player)
         {
             if (player is null || !player.TryGetExtraData(_pdKey, out PlayerData? pd))
@@ -2377,6 +2392,13 @@ namespace SS.Core.Modules
                 return;
             }
 
+            ProcessDeath(arena, ad, player, killer, bounty);
+        }
+
+        // A player's death, as its own client reports it (Packet_Die) or as a module reports it for a fake player
+        // (IGame.FakeDeath): advisors, points, the green, the flag transfer, the S2C Kill packet and KillCallback.
+        private void ProcessDeath(Arena arena, ArenaData ad, Player player, Player killer, short bounty)
+        {
             short flagCount = player.Packet.FlagsCarried;
 
             _playerData.Lock();
@@ -2504,7 +2526,8 @@ namespace SS.Core.Modules
 
                 _logManager.LogA(LogLevel.Info, nameof(Game), arena, $"{player.Name} killed by {killer.Name} (bty={bounty},flags={flagTransferCount},pts={points})");
 
-                if (!player.Flags.SentWeaponPacket)
+                // Not for a fake player: a module drives it, and one that never fires (a ball carrier) is not idling.
+                if (!player.Flags.SentWeaponPacket && player.Type != ClientType.Fake)
                 {
                     if (player.TryGetExtraData(_pdKey, out PlayerData? pd))
                     {

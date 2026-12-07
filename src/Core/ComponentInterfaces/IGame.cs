@@ -175,6 +175,21 @@ namespace SS.Core.ComponentInterfaces
         void FakeKill(Player killer, Player killed, short pts, short flags);
 
         /// <summary>
+        /// Processes a death exactly as if <paramref name="killed"/> had sent a C2S die packet.
+        /// </summary>
+        /// <remarks>
+        /// Unlike <see cref="FakeKill"/>, which only sends the S2C kill packet, this is the whole death:
+        /// <see cref="IKillAdvisor"/>s, points, the green, the carried flags' transfer, the S2C kill packet, the killed
+        /// player's dead state and <see cref="KillCallback"/>. It is meant for a module that plays a fake player (an AI
+        /// player), whose deaths should count as players' do. Nothing happens unless both players are playing in the same
+        /// arena.
+        /// </remarks>
+        /// <param name="killed">The player that died.</param>
+        /// <param name="killer">The player that made the kill (the killed player itself for a death nobody caused).</param>
+        /// <param name="bounty">The killed player's bounty when it died.</param>
+        void FakeDeath(Player killed, Player killer, short bounty);
+
+        /// <summary>
         /// Gets the percentage of weapons that are being ignored for a given player.
         /// </summary>
         /// <param name="player">The player to get info about.</param>

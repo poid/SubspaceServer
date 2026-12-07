@@ -334,6 +334,10 @@ namespace SS.Replay
             if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
                 return;
 
+            // A bot created after the recording started: enter it as it was before this change.
+            if (player.Type == ClientType.Fake)
+                ad.EnsureFakeEntered(player, oldShip, oldFreq);
+
             if (newShip == oldShip)
             {
                 byte[] buffer = _recordBufferPool.Rent(FreqChange.Length);
@@ -365,6 +369,11 @@ namespace SS.Replay
 
             if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
                 return;
+
+            if (killer.Type == ClientType.Fake)
+                ad.EnsureFakeEntered(killer, killer.Ship, killer.Freq);
+            if (killed.Type == ClientType.Fake)
+                ad.EnsureFakeEntered(killed, killed.Ship, killed.Freq);
 
             byte[] buffer = _recordBufferPool.Rent(Kill.Length);
             ref Kill kill = ref MemoryMarshal.AsRef<Kill>(buffer.AsSpan(0, Kill.Length));
@@ -665,6 +674,8 @@ namespace SS.Replay
             if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
                 return;
 
+            ad.EnsureFakeEntered(player, player.Ship, player.Freq);
+
             C2S_PositionPacket c2sPosition = positionPacket;
             c2sPosition.Type = (byte)C2SPacketType.Position;
             RecordPosition(ad, player, in c2sPosition, in extra, hasExtraPositionData);
@@ -938,11 +949,19 @@ namespace SS.Replay
                 try
                 {
                     // Enter
+                    ad.ClearEnteredFakes();
+
                     foreach (Player player in _playerData.Players)
                     {
                         if (player.Arena == arena
                             && player.Status == PlayerState.Playing)
                         {
+                            if (player.Type == ClientType.Fake)
+                            {
+                                ad.EnsureFakeEntered(player, player.Ship, player.Freq);
+                                continue;
+                            }
+
                             byte[] buffer = _recordBufferPool.Rent(Enter.Length);
                             ref Enter enter = ref MemoryMarshal.AsRef<Enter>(buffer.AsSpan(0, Enter.Length));
                             enter = new(ServerTick.Now, (short)player.Id, player.Name, player.Squad, player.Ship, player.Freq);
@@ -2936,10 +2955,55 @@ namespace SS.Replay
                 return PlaybackQueue.Count > 0;
             }
 
+            /// <summary>
+            /// For a recording, the fake players an Enter event has been queued for.
+            /// </summary>
+            /// <remarks>
+            /// A fake player (a server-side bot) enters an arena without <see cref="PlayerActionCallback"/>, so a recording
+            /// would have no Enter event for one created after it started, and a playback could not map that player's
+            /// events to anyone. <see cref="EnsureFakeEntered"/> queues one the first time the recording sees it.
+            /// </remarks>
+            private readonly HashSet<Player> _enteredFakePlayers = [];
+
+            /// <summary>
+            /// Queues an Enter event for a fake player, unless one has been queued for it in this recording.
+            /// </summary>
+            /// <param name="player">The fake player.</param>
+            /// <param name="ship">The ship to enter it with (the one it had before the event being recorded).</param>
+            /// <param name="freq">The team to enter it with.</param>
+            public void EnsureFakeEntered(Player player, ShipType ship, short freq)
+            {
+                lock (Lock)
+                {
+                    if (State != ReplayState.Recording || RecorderQueue is null || RecorderQueue.IsAddingCompleted)
+                        return;
+
+                    if (!_enteredFakePlayers.Add(player))
+                        return;
+
+                    byte[] buffer = _recordBufferPool.Rent(Enter.Length);
+                    ref Enter enter = ref MemoryMarshal.AsRef<Enter>(buffer.AsSpan(0, Enter.Length));
+                    enter = new(ServerTick.Now, (short)player.Id, player.Name, player.Squad, ship, freq);
+                    RecorderQueue.Add(new RecordBuffer(buffer, Enter.Length));
+                }
+            }
+
+            /// <summary>
+            /// Forgets which fake players have been entered, for a new recording.
+            /// </summary>
+            public void ClearEnteredFakes()
+            {
+                lock (Lock)
+                {
+                    _enteredFakePlayers.Clear();
+                }
+            }
+
             public bool TryReset()
             {
                 lock (Lock)
                 {
+                    _enteredFakePlayers.Clear();
                     Settings = default;
                     IFreqManagerEnforcerAdvisorRegistrationToken = null;
                     State = ReplayState.None;

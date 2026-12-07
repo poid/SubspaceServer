@@ -606,16 +606,13 @@ namespace SS.Bots
             }, arena);
         }
 
-        // The server has ruled on a death that a real player's client reported (its death packet): the kill packet
-        // has gone to every client. The sim gets the same ruling (PlayerDeath) — the killer's reward and flags, the
-        // death green, and the explosion if the sim had not seen that death itself. Fires wherever the server
-        // handles packets, so it only queues the ruling for the pump.
-        //
-        // A bot's death never comes through here: the sim decides those, and HandleDeath sends the kill packet
-        // and gives the sim its ruling in one place.
+        // The server has ruled on a death — one a real player's client reported (its death packet), or a bot's, which
+        // HandleDeath reported for it (IGame.FakeDeath): the kill packet has gone to every client. The sim gets the same
+        // ruling (PlayerDeath) — the killer's reward and flags, the death green, and the explosion if the sim had not
+        // seen that death itself. Fires wherever the server handles deaths, so it only queues the ruling for the pump.
         private void Callback_Kill(Arena arena, Player killer, Player killed, short bounty, short flagCount, short points, Prize green)
         {
-            if (killed.Type == ClientType.Fake || !arena.TryGetExtraData(_adKey, out ArenaData? ad) || ad.World is null)
+            if (!arena.TryGetExtraData(_adKey, out ArenaData? ad) || ad.World is null)
                 return;
 
             // The kill packet carries the points before the flagger bonus, which the Game module adds after sending it
@@ -698,7 +695,7 @@ namespace SS.Bots
         #region Bot heartbeat
 
         // The bot SIM-PUMP. Runs on the ARENA's thread (via IArenaTimer) — the single writer of all bot state,
-        // so every call below (IBalls, FakePosition, FakeKill, the sim) is made directly. This is ONE of the
+        // so every call below (IBalls, FakePosition, FakeDeath, the sim) is made directly. This is ONE of the
         // three decoupled cadences (see AttachModule): it advances physics and drains real-player packets every
         // pump (small, so rewind staleness stays low); AI Think() runs every ThinkTicks; position SEND
         // runs every SendTicks (and immediately on a fire). All three are gated off world.CurrentTick below.
@@ -1919,7 +1916,7 @@ namespace SS.Bots
                             ad.Combat.Kills++;
                         if (FindBot(ad, e.PrimaryId.Int) is not null)
                             ad.Combat.Deaths++;
-                        HandleDeath(ad, arena, world, e.PrimaryId.Int, e.SecondaryId.Int);
+                        HandleDeath(ad, arena, e.PrimaryId.Int, e.SecondaryId.Int, (short)e.IntC);
                         break;
 
                     case EventKind.WarpFlash:
@@ -2073,49 +2070,36 @@ namespace SS.Bots
             return null;
         }
 
-        // victimId died; attackerId is the killer the engine stamped on PlayerDied (== victimId for a
+        // victimId died with `bounty`; attackerId is the killer the engine stamped on PlayerDied (== victimId for a
         // suicide/environmental death, or an unresolved id that just falls through to self-attribution).
-        // For a bot, the server's ruling is made here: the kill packet to every client, then the same ruling to
-        // the sim (PlayerDeath), which applies the outcome — the sim only exploded the ship.
-        private void HandleDeath(ArenaData ad, Arena arena, ReplayController world, int victimId, int attackerId)
+        // For a bot, this is its client's death report: the server rules on it as on any player's (IGame.FakeDeath —
+        // advisors, points, green, flag transfer, the kill packet, KillCallback), and Callback_Kill hands that ruling
+        // to the sim (PlayerDeath), which applies the outcome — the sim only exploded the ship.
+        private void HandleDeath(ArenaData ad, Arena arena, int victimId, int attackerId, short bounty)
         {
             if (!ad.PlayerById.TryGetValue(victimId, out Player? victim))
                 return;
 
             // Only DRIVE deaths for bots. A real client is authoritative over its own death (it dies from
-            // its own client-side damage model); FakeKill-ing a real player from the sim would kill them
+            // its own client-side damage model); killing a real player from the sim would kill them
             // out from under their client. See the PvP-vs-humans TODO below.
             if (victim.Type != ClientType.Fake)
                 return;
 
+            // The killer, if it is still playing here; otherwise (environmental, unattributed, or it has since left) the
+            // death is the bot's own, as a client reports one nobody caused.
             Player? killer = null;
-            if (attackerId != victimId)
-                ad.PlayerById.TryGetValue(attackerId, out killer);
+            if (attackerId != victimId
+                && ad.PlayerById.TryGetValue(attackerId, out Player? attacker)
+                && attacker.Status == PlayerState.Playing
+                && attacker.Arena == arena)
+                killer = attacker;
 
-            // Flags the victim carries transfer to the killer (the server flag game is authoritative for
-            // flags — FakeKill only fills the kill packet, it does NOT move flags). Get the count for the
-            // packet, send it, THEN perform the transfer, since the transfer can end the flag game / send a
-            // FlagReset and must follow the kill packet.
-            short flagCount = 0;
-            if (ad.CarryFlags is not null && killer is not null)
-                flagCount = ad.CarryFlags.GetPlayerKillTransferCount(arena, victim, killer);
-
-            // DIAG (temporary): confirm attribution + flag transfer.
+            // DIAG (temporary): confirm attribution.
             _logManager.LogM(LogLevel.Info, nameof(BotsModule),
-                $"DEATH {victim.Name} killed by {(killer?.Name ?? "<self/env>")} flags={flagCount}");
+                $"DEATH {victim.Name} killed by {(killer?.Name ?? "<self/env>")} bounty={bounty}");
 
-            // The engine decided this ship died; tell the server/clients so scoring and the normal
-            // death/respawn flow happen. FakeKill needs a killer — self-attribute when the death was
-            // environmental / unattributed (attackerId == victim or an id we don't track).
-            Player killerOrSelf = killer ?? victim;
-            _game.FakeKill(killerOrSelf, victim, 0, flagCount);
-
-            // The sim gets exactly what that kill packet told the clients: no points, the flags transferred and the
-            // packet's green (FakeKill sends prize 0).
-            world.PlayerDeath(new ID(victim.Id), new ID(killerOrSelf.Id), 0, flagCount, 0, world.CurrentTick + 1);
-
-            if (ad.CarryFlags is not null && killer is not null && flagCount > 0)
-                ad.CarryFlags.TransferFlagsForPlayerKill(arena, victim, killer);
+            _game.FakeDeath(victim, killer ?? victim, bounty);
 
             // TODO(respawn): re-add the bot's ship to the sim at a spawn point after its death delay.
             // TODO(real players): a real client is normally authoritative over its own death. Driving

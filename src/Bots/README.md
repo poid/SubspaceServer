@@ -137,6 +137,7 @@ BackOffRangeScale=150
 ;   FinishTargetEnergy=30 with FinishRange=12  close in on a weakened target
 ;   JukeTicks=40 with JukeOffset=6             break the line every 40 ticks
 ;   HitChanceReaction=45                       ticks a target takes to start dodging, in hit chances (default 20)
+;   FireReserve=40                             no shot that leaves the bot under 40% energy, except a finishing bomb
 ```
 
 ### Recording games with bots

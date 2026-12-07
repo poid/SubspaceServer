@@ -36,6 +36,7 @@ namespace SS.Bots
     ///   <item><term>ValueShots</term><description>1 = hold shots not worth their energy.</description></item>
     ///   <item><term>LowEnergyCostWeight</term><description>% extra weight on a shot's energy as energy runs low (with ValueShots).</description></item>
     ///   <item><term>FreeShotEnergy</term><description>Energy %, at or above which shots count as free (with ValueShots; 0 = never).</description></item>
+    ///   <item><term>FireReserve</term><description>Energy % a shot may not take the bot below, except a bomb that finishes the target (0 = off).</description></item>
     ///   <item><term>PreferredRange</term><description>Tiles held from the enemy fought.</description></item>
     ///   <item><term>EngageRange</term><description>Tiles within which the bot fights rather than closes in.</description></item>
     ///   <item><term>HitChanceReaction</term><description>Ticks a target is assumed to take to start dodging, in the bot's hit chances.</description></item>
@@ -85,6 +86,7 @@ namespace SS.Bots
             if (Int(config, ch, section, "ValueShots") is int valueShots) p = p with { ValueShots = valueShots != 0 };
             if (Percent(config, ch, section, "LowEnergyCostWeight") is float costWeight) p = p with { LowEnergyCostWeight = costWeight };
             if (Percent(config, ch, section, "FreeShotEnergy") is float free) p = p with { FreeShotEnergyShare = free };
+            if (Percent(config, ch, section, "FireReserve") is float reserve) p = p with { FireReserveShare = Math.Clamp(reserve, 0f, 1f) };
             if (Int(config, ch, section, "PreferredRange") is int range) p = p with { PreferredRangeTiles = Math.Max(1, range) };
             if (Int(config, ch, section, "EngageRange") is int engage) p = p with { EngageRangeTiles = Math.Max(1, engage) };
             if (Int(config, ch, section, "HitChanceReaction") is int hitReaction) p = p with { HitChanceReactionTicks = Math.Max(0, hitReaction) };
