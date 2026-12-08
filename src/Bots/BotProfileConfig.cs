@@ -40,7 +40,7 @@ namespace SS.Bots
     ///   <item><term>MinHitChance</term><description>Least % chance a shot must have of connecting by the time it arrives, the target dodging (0 = off).</description></item>
     ///   <item><term>PreferredRange</term><description>Tiles held from the enemy fought.</description></item>
     ///   <item><term>EngageRange</term><description>Tiles within which the bot fights rather than closes in.</description></item>
-    ///   <item><term>HitChanceReaction</term><description>Ticks a target is assumed to take to start dodging, in the bot's hit chances.</description></item>
+    ///   <item><term>HitChanceReaction</term><description>Ticks a target is assumed to take to start dodging, in the bot's hit chances (default: fitted to league recordings per weapon).</description></item>
     ///   <item><term>BackOffStart</term><description>Energy % below which the held range grows in step (0 = off).</description></item>
     ///   <item><term>BackOffRangeScale</term><description>% of the preferred range held at empty energy (with BackOffStart).</description></item>
     ///   <item><term>LowEnergyBackOff</term><description>Energy % below which the range is half again (without BackOffStart; 0 = off).</description></item>

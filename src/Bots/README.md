@@ -138,7 +138,8 @@ BackOffRangeScale=150
 ;   ValueShots=1 with FreeShotEnergy=80        hold shots not worth their energy, except near full
 ;   FinishTargetEnergy=30 with FinishRange=12  close in on a weakened target
 ;   JukeTicks=40 with JukeOffset=6             break the line every 40 ticks
-;   HitChanceReaction=45                       ticks a target takes to start dodging, in hit chances (default 20)
+;   HitChanceReaction=45                       ticks a target takes to start dodging, in hit chances (default: fitted to
+;                                              league recordings, 8.5 for guns and 4 for bombs)
 ;   FireReserve=40                             no shot that leaves the bot under 40% energy, except a finishing bomb
 ;   MinHitChance=40                            no shot with under a 40% chance of connecting (the target dodging)
 ```
