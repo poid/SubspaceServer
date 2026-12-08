@@ -269,6 +269,7 @@ namespace SS.Bots
             PlayerActionCallback.Register(arena, Callback_PlayerAction);
             int pumpMs = (int)ad.PumpTicks * MsPerSimTick;
             _arenaTimer.SetTimer<Arena>(arena, ArenaTimer_Pump, pumpMs, pumpMs, arena, arena);
+            ad.Attached = true;
             return true;
         }
 
@@ -2414,17 +2415,39 @@ namespace SS.Bots
             return BotProfileConfig.TryGet(_configManager, ch, "medium", out BotProfile medium) ? medium : BotProfile.Medium;
         }
 
+        [CommandHelp(
+            Targets = CommandTarget.None,
+            Args = "[combat|ball [<profile>]] [<ship>] [<freq>] [<name>]",
+            Description = """
+                Spawns a server-side bot at your position (the map centre if you are spectating).
+                combat: fights the other teams. ball: plays the ball game (gets, carries and scores the ball).
+                profile: easy, medium (the default) or hard, or one the arena's config defines in a
+                [BotProfile-<name>] section. ship: a ship's name or its first letters, at least three
+                (jav, levi); Warbird by default. freq: 0 to 9999, default 0; bots attack other freqs.
+                name: the rest of the line, default Bot.
+                Example: ?spawnbot combat hard jav 1 Hard Jav
+                Only works in arenas that attach SS.Bots.BotsModule. Use ?killbots to remove them.
+                """)]
         private void Command_spawnbot(ReadOnlySpan<char> commandName, ReadOnlySpan<char> parameters, Player player, ITarget target)
         {
             Arena? arena = player.Arena;
             if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
                 return;
 
-            // Usage: ?spawnbot [orbit|straight|combat|ball [<profile>]] [freq] [name]. Optional brain
+            // The command is zone-wide, but a bot only runs where the module is attached: anywhere else it would
+            // be created and then never move or see anyone.
+            if (!ad.Attached)
+            {
+                _chat.SendMessage(player, "Bots: this arena has no bots. Add SS.Bots.BotsModule to its Modules:AttachModules.");
+                return;
+            }
+
+            // Usage: ?spawnbot [orbit|straight|combat|ball [<profile>]] [ship] [freq] [name]. Optional brain
             // selector (then a profile for combat/ball: easy, medium, hard, or one the arena's config defines in a
-            // [BotProfile-<name>] section — see BotProfileConfig), then an optional numeric freq (default 0), then
-            // the name. "straight" = wall-collision probe; "combat" = Mode 4 fighter; "ball" = Mode 3 soccer
-            // (retrieve/carry/score/defend). Spawn bots on different freqs to have them play/fight.
+            // [BotProfile-<name>] section — see BotProfileConfig), then an optional ship (default Warbird), then an
+            // optional numeric freq (default 0), then the name. "straight" = wall-collision probe; "combat" = Mode 4
+            // fighter; "ball" = Mode 3 soccer (retrieve/carry/score/defend). Spawn bots on different freqs to have
+            // them play/fight.
             ReadOnlySpan<char> parms = parameters.Trim();
 
             IBotBrain brain = new OrbitBrain();
@@ -2455,6 +2478,14 @@ namespace SS.Bots
                 parms = PopToken(parms);
             }
 
+            // Optional ship as the next token (a ship's name, or its first three letters or more); otherwise Warbird.
+            ShipType ship = ShipType.Warbird;
+            if (TryParseShip(PeekToken(parms), out ShipType parsedShip))
+            {
+                ship = parsedShip;
+                parms = PopToken(parms);
+            }
+
             // Optional numeric freq (0-9999) as the next token; otherwise default 0.
             short freq = 0;
             if (short.TryParse(PeekToken(parms), out short parsedFreq) && parsedFreq >= 0 && parsedFreq <= 9999)
@@ -2466,8 +2497,6 @@ namespace SS.Bots
             string name = parms.Trim().ToString();
             if (name.Length == 0)
                 name = "Bot";
-
-            const ShipType ship = ShipType.Warbird;
 
             // Create the fake in spectator mode, then change it into a real ship via the Game module.
             // CreateFakePlayer sets player.Ship as a raw field and sends the "entering" packet (so the
@@ -2520,12 +2549,33 @@ namespace SS.Bots
                 ad.Bots.Add(new Bot { Player = botPlayer, ShipSlot = slot, Brain = brain, SimShip = ship, SimFreq = freq });
                 Volatile.Write(ref ad.RosterChanged, 1);
 
-                _chat.SendMessage(caller, $"Bots: spawned '{name}' ({brainLabel}, freq {freq}).");
+                _chat.SendMessage(caller, $"Bots: spawned '{name}' ({brainLabel}, {ship}, freq {freq}).");
             }, arena))
             {
                 _chat.SendMessage(player, "Bots: could not queue the spawn on the arena's thread.");
                 _fake.EndFaked(botPlayer);
             }
+        }
+
+        private static readonly string[] ShipNames = ["warbird", "javelin", "spider", "leviathan", "terrier", "weasel", "lancaster", "shark"];
+
+        // The ship a token names: a ship's name or the start of one, at least three letters ("jav", "levi"), any case.
+        private static bool TryParseShip(ReadOnlySpan<char> token, out ShipType ship)
+        {
+            if (token.Length >= 3)
+            {
+                for (int i = 0; i < ShipNames.Length; i++)
+                {
+                    if (ShipNames[i].AsSpan().StartsWith(token, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ship = (ShipType)i;
+                        return true;
+                    }
+                }
+            }
+
+            ship = ShipType.Warbird;
+            return false;
         }
 
         // First whitespace-delimited token of a parameter span (empty if none).
@@ -2544,6 +2594,10 @@ namespace SS.Bots
             return sp < 0 ? default : s[(sp + 1)..].TrimStart();
         }
 
+        [CommandHelp(
+            Targets = CommandTarget.None,
+            Args = null,
+            Description = "Removes every server-side bot in your arena (those from ?spawnbot and ?loadtest).")]
         private void Command_killbots(ReadOnlySpan<char> commandName, ReadOnlySpan<char> parameters, Player player, ITarget target)
         {
             Arena? arena = player.Arena;
@@ -2644,7 +2698,7 @@ namespace SS.Bots
             // does the obvious thing.
             List<Arena> targetArenas = new(arenaCount);
 
-            if (player.Arena is not null && player.Arena.TryGetExtraData(_adKey, out _))
+            if (player.Arena is not null && player.Arena.TryGetExtraData(_adKey, out ArenaData? callerAd) && callerAd.Attached)
                 targetArenas.Add(player.Arena);
 
             if (targetArenas.Count < arenaCount)
@@ -2660,7 +2714,8 @@ namespace SS.Bots
 
                         if (candidate.Status == ArenaState.Running
                             && !targetArenas.Contains(candidate)
-                            && candidate.TryGetExtraData(_adKey, out _))
+                            && candidate.TryGetExtraData(_adKey, out ArenaData? candidateAd)
+                            && candidateAd.Attached)
                         {
                             targetArenas.Add(candidate);
                         }
@@ -3018,6 +3073,11 @@ namespace SS.Bots
             /// expires, so a flood of bricks logs it once rather than per brick. Arena-thread owned.</summary>
             public bool WarnedBricksFull;
 
+            /// <summary>Whether this module is attached to the arena (Modules:AttachModules). The per-arena data
+            /// exists in every arena, but only an attached arena runs the sim and feeds it players, so bots are only
+            /// spawned in one. Set in AttachModule; cleared by the reset in DetachModule.</summary>
+            public bool Attached;
+
             /// <summary>Bots whose carried-flag count the server's flag game has just changed. Filled by the
             /// flag callbacks (any thread), drained by the pump, which sends the sim the new count.</summary>
             public readonly ConcurrentQueue<Player> FlagChanges = new();
@@ -3217,6 +3277,7 @@ namespace SS.Bots
                 WarnedShipsFull = false;
                 ActiveBricks.Clear();
                 WarnedBricksFull = false;
+                Attached = false;
                 World = null;
                 EventCollector = null;
                 Nav = null;

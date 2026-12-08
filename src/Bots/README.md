@@ -105,11 +105,13 @@ the engine depending only on the protocol *structs*, not the full networking lib
    (e.g. `sysop`, alongside `cmd_makefake`). Without this, the commands are silently denied even
    though the module loaded. A public command `?foo` needs `cmd_foo`; a private/targeted one needs
    `privcmd_foo`.
-5. In-game: `?spawnbot <name>` and `?killbots`.
+5. In-game: `?spawnbot [combat|ball [<profile>]] [<ship>] [<freq>] [<name>]` and `?killbots` (`?man spawnbot`
+   for the details). `<ship>` is a ship's name or its first three letters or more (`jav`, `levi`); the default is
+   Warbird. In an arena without the module attached, `?spawnbot` refuses.
 
 ### Bot profiles
 
-`?spawnbot combat|ball [<profile>] [freq] [name]` takes a profile: the built-in `easy`, `medium` or
+`?spawnbot combat|ball [<profile>] [<ship>] [freq] [name]` takes a profile: the built-in `easy`, `medium` or
 `hard`, or one the arena's config defines. A `[BotProfile-<name>]` section either changes a built-in
 profile (`[BotProfile-medium]`) or, with a `Base` key, defines a new one from a built-in. Only the keys
 listed change; every other setting keeps the base value, and every setting's default is how the bots
@@ -138,6 +140,7 @@ BackOffRangeScale=150
 ;   JukeTicks=40 with JukeOffset=6             break the line every 40 ticks
 ;   HitChanceReaction=45                       ticks a target takes to start dodging, in hit chances (default 20)
 ;   FireReserve=40                             no shot that leaves the bot under 40% energy, except a finishing bomb
+;   MinHitChance=40                            no shot with under a 40% chance of connecting (the target dodging)
 ```
 
 ### Recording games with bots
