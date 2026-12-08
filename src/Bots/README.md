@@ -101,7 +101,7 @@ the engine depending only on the protocol *structs*, not the full networking lib
    ```
 3. Attach per arena — in the arena's conf, add `Bots` to `Modules:AttachModules`.
 4. Grant the command capabilities — the commands are capability-gated like every server command, so
-   add `cmd_spawnbot` and `cmd_killbots` to the appropriate group file in `conf/groupdef.dir/`
+   add `cmd_spawnbot`, `cmd_spawnturret` and `cmd_killbots` to the appropriate group file in `conf/groupdef.dir/`
    (e.g. `sysop`, alongside `cmd_makefake`). Without this, the commands are silently denied even
    though the module loaded. A public command `?foo` needs `cmd_foo`; a private/targeted one needs
    `privcmd_foo`.
@@ -142,6 +142,59 @@ BackOffRangeScale=150
 ;                                              league recordings, 8.5 for guns and 4 for bombs)
 ;   FireReserve=40                             no shot that leaves the bot under 40% energy, except a finishing bomb
 ;   MinHitChance=40                            no shot with under a 40% chance of connecting (the target dodging)
+```
+
+### Turrets
+
+A turret is a bot that stands at a fixed spot, turns to the nearest enemy within its range and fires at it. It is
+made for game types that need gun emplacements:
+
+- **Damage, not energy.** It is created with a damage amount and dies only once it has taken that much. Hits come off
+  that amount and never lower its energy; its energy and recharge still decide when it can fire. Its own weapons
+  (its own bomb's blast) and environment damage (wormholes) cost it nothing. Shields, the flag-carrier modifier and
+  safe tiles reduce a hit first, as for any ship.
+- **Static.** The bot sim pins it in place (the `SetTurret` command in the physics library): repels, wormhole pull,
+  bomb recoil and warps cannot move it. It still turns, at its ship's turn rate.
+- **Weapons.** Bullets, bombs or both. With both it uses bullets up to its bomb range (default half its range) and
+  bombs beyond. It can be given repels, and uses them on fire on its way while it has any. Nothing else.
+- **Aim.** A bot profile (easy, medium, hard or a `[BotProfile-<name>]` section) gives its reaction delay, aim error
+  and shot margin. It fires only when the shot would connect, and keeps no energy reserve.
+- **Destroyed for good.** Its death counts as any player's (kill points, `KillCallback`), then
+  `BotTurretDestroyedCallback` fires and it is removed once its explosion has played.
+
+Three ways to place one:
+
+1. **From a module**: `IBotTurrets` (in `SS.Core.ComponentInterfaces`, registered by this module) —
+   `SpawnTurret(arena, new BotTurretOptions { X = 500, Y = 500, Damage = 3000, Bombs = true, Freq = 1 })` returns
+   the turret's player; `RemoveTurret` removes one without a death; `TryGetDamageLeft` says how much damage it can
+   still take. Subscribe to `BotTurretDestroyedCallback` on the arena to hear of destroyed turrets.
+2. **By hand**: `?spawnturret <damage> [weapons=bullets|bombs|both] [range=<tiles>] [bombrange=<tiles>] [repels=<n>]
+   [profile=<name>] [ship=<ship>] [freq=<freq>] [<name>]` places one on your tile (`?man spawnturret`). Needs the
+   `cmd_spawnturret` capability. `?killbots` removes turrets too.
+3. **In the arena's config**, placed when the arena starts:
+
+```ini
+[Turrets]
+Placements = north,south
+
+; X, Y and Damage are required. Defaults: Weapons=bullets, Range=30, BombRange=half the range, Repels=0,
+; Profile=medium, Ship=Warbird, Freq=0, Name=Turret.
+[Turret-north]
+X = 512
+Y = 400
+Damage = 3000
+Weapons = both
+Range = 40
+Repels = 2
+Freq = 1
+Name = North Gun
+
+[Turret-south]
+X = 512
+Y = 624
+Damage = 3000
+Weapons = bullets
+Freq = 0
 ```
 
 ### Recording games with bots

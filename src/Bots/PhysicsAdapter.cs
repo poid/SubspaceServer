@@ -321,6 +321,42 @@ namespace SS.Bots
             };
         }
 
+        /// <summary>
+        /// Makes a ship a turret (CommandKind.SetTurret): hits come off <paramref name="damage"/> (whole energy) instead of
+        /// its energy, and it dies once that is used up; pinned at <paramref name="pin1000"/> (Coordinates1000), nothing
+        /// moves it.
+        /// </summary>
+        public static PhysicsCommand TurretCommand(int shipSlot, uint tick, int damage, bool pinned, Point pin1000)
+        {
+            return new PhysicsCommand
+            {
+                Tick = tick,
+                Kind = CommandKind.SetTurret,
+                ShipSlot = shipSlot,
+                WeaponLevel = damage,      // SetTurret reads the damage amount from here
+                WeaponAlternate = pinned,  // …and whether it is pinned from here
+                Position = pin1000,
+            };
+        }
+
+        /// <summary>
+        /// Gives a ship <paramref name="count"/> prizes of one type as the server's *prize does (S2C 0x20 —
+        /// CommandKind.PrizeAward), or takes them away with <paramref name="negative"/>. Item counts stop at the ship's
+        /// maximums.
+        /// </summary>
+        public static PhysicsCommand PrizeAwardCommand(int shipSlot, uint tick, QS.Networking.Protocols.Game.Enums.PrizeTypes prize, int count, bool negative)
+        {
+            return new PhysicsCommand
+            {
+                Tick = tick,
+                Kind = CommandKind.PrizeAward,
+                ShipSlot = shipSlot,
+                PrizeType = prize,
+                PrizeNegative = negative,
+                WeaponLevel = count, // PrizeAward reads the count from here
+            };
+        }
+
         /// <summary>Removes a ship from the sim.</summary>
         /// <param name="byServer">True when the server took the ship out — a real player leaving the arena or put
         /// in spectator. The sim then lets that tick's input run for the ship first, as Continuum handles the

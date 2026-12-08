@@ -58,9 +58,10 @@ namespace SS.Bots
     /// </para>
     /// </remarks>
     [ModuleInfo("Server-side AI players (bots) driven by the QS physics engine.")]
-    public sealed class BotsModule : IModule, IArenaAttachableModule
+    public sealed class BotsModule : IModule, IArenaAttachableModule, IBotTurrets
     {
         private readonly IArenaManager _arenaManager;
+        private readonly IMainloop _mainloop;
         private readonly IFake _fake;
         private readonly IGame _game;
         private readonly IArenaTimer _arenaTimer;
@@ -75,6 +76,11 @@ namespace SS.Bots
 
         private IPhysicsWorldProvider _worldProvider = null!;
         private ArenaDataKey<ArenaData> _adKey;
+        private InterfaceRegistrationToken<IBotTurrets>? _iBotTurretsToken;
+
+        /// <summary>Every live turret, for <see cref="IBotTurrets"/> calls from any thread. Added when the fake player is
+        /// made, removed with the bot (<see cref="RemoveBot"/>) or when its spawn fails.</summary>
+        private readonly ConcurrentDictionary<Player, TurretState> _turrets = new();
 
         // The zone's door and green seeds (see SyncSeeds). Optional: a zone that does not load the Security
         // module sends its clients no seeds either, so there is nothing to agree with.
@@ -183,6 +189,7 @@ namespace SS.Bots
 
         public BotsModule(
             IArenaManager arenaManager,
+            IMainloop mainloop,
             IFake fake,
             IGame game,
             IArenaTimer arenaTimer,
@@ -196,6 +203,7 @@ namespace SS.Bots
             IPlayerData playerData)
         {
             _arenaManager = arenaManager ?? throw new ArgumentNullException(nameof(arenaManager));
+            _mainloop = mainloop ?? throw new ArgumentNullException(nameof(mainloop));
             _fake = fake ?? throw new ArgumentNullException(nameof(fake));
             _game = game ?? throw new ArgumentNullException(nameof(game));
             _arenaTimer = arenaTimer ?? throw new ArgumentNullException(nameof(arenaTimer));
@@ -225,14 +233,21 @@ namespace SS.Bots
             SecuritySeedChangedCallback.Register(broker, Callback_SecuritySeedChanged);
 
             _commandManager.AddCommand("spawnbot", Command_spawnbot);
+            _commandManager.AddCommand("spawnturret", Command_spawnturret);
             _commandManager.AddCommand("killbots", Command_killbots);
             _commandManager.AddCommand("loadtest", Command_loadtest);
+
+            _iBotTurretsToken = broker.RegisterInterface<IBotTurrets>(this);
             return true;
         }
 
         bool IModule.Unload(IComponentBroker broker)
         {
+            if (broker.UnregisterInterface(ref _iBotTurretsToken) != 0)
+                return false;
+
             _commandManager.RemoveCommand("spawnbot", Command_spawnbot);
+            _commandManager.RemoveCommand("spawnturret", Command_spawnturret);
             _commandManager.RemoveCommand("killbots", Command_killbots);
             _commandManager.RemoveCommand("loadtest", Command_loadtest);
 
@@ -536,7 +551,11 @@ namespace SS.Bots
             _arenaLoop.WaitForArenaWorkItemDrain(arena);
 
             foreach (Bot bot in ad.Bots)
+            {
+                if (bot.Turret is not null)
+                    _turrets.TryRemove(bot.Player, out _);
                 _fake.EndFaked(bot.Player);
+            }
 
             if (ad.CarryFlags is not null)
                 arena.ReleaseInterface(ref ad.CarryFlags);
@@ -702,7 +721,18 @@ namespace SS.Bots
         // runs every SendTicks (and immediately on a fire). All three are gated off world.CurrentTick below.
         private bool ArenaTimer_Pump(Arena arena)
         {
-            if (!arena.TryGetExtraData(_adKey, out ArenaData? ad) || ad.World is null)
+            if (!arena.TryGetExtraData(_adKey, out ArenaData? ad))
+                return true;
+
+            // The turrets the arena's config places ([Turrets] Placements), once the arena is up: its settings are
+            // loaded by then (the sim is built from them). Made on the mainloop, where players are made.
+            if (!ad.ConfigTurretsQueued && arena.Status == ArenaState.Running)
+            {
+                ad.ConfigTurretsQueued = true;
+                _mainloop.QueueMainWorkItem(SpawnConfigTurrets, arena);
+            }
+
+            if (ad.World is null)
                 return true; // keep the timer alive; nothing to simulate yet
 
             ReplayController world = ad.World;
@@ -786,7 +816,8 @@ namespace SS.Bots
                     // through a decision stops at once: don't steer or fire a corpse (fixes phantom rapid-fire
                     // after death).
                     ref readonly ShipState simShip = ref world.Canonical.Ships[bot.ShipSlot];
-                    bool dead = simShip.DeathRemainingTimer > 0 || simShip.EnterDelayRemaining > 0;
+                    bool dead = simShip.DeathRemainingTimer > 0 || simShip.EnterDelayRemaining > 0
+                        || bot.Turret is { Destroyed: true }; // a destroyed turret never comes back (removed by RemoveDestroyedTurrets)
                     ITickControlledBrain? controlled = bot.Brain as ITickControlledBrain;
                     if (dead)
                     {
@@ -891,6 +922,10 @@ namespace SS.Bots
             // Resolve the physics event stream (accumulated across this pump's ticks): deaths, the bots' ball catches
             // and throws, flag drops and goals, rebuild count.
             ProcessEvents(ad, arena, world);
+
+            // Turrets: what damage they can still take (IBotTurrets.TryGetDamageLeft), and the destroyed ones removed
+            // once their explosion has played.
+            UpdateTurrets(ad, world);
 
             // Final reconcile: pull in any server ball change since the ticks so the sim ends matching truth.
             ReconcileBallToSim(ad, arena, world);
@@ -2102,6 +2137,15 @@ namespace SS.Bots
 
             _game.FakeDeath(victim, killer ?? victim, bounty);
 
+            // A turret that died has taken all its damage: it is destroyed for good. Tell the game types, and leave it
+            // to explode; UpdateTurrets removes it once the explosion has played.
+            if (FindBot(ad, victimId) is { Turret: TurretState turret } && !turret.Destroyed)
+            {
+                turret.Destroyed = true;
+                turret.DamageLeft = 0;
+                BotTurretDestroyedCallback.Fire(arena, arena, victim, killer);
+            }
+
             // TODO(respawn): re-add the bot's ship to the sim at a spawn point after its death delay.
             // TODO(real players): a real client is normally authoritative over its own death. Driving
             // a real player's death purely from the server needs energy + death sync to feel right;
@@ -2594,10 +2638,429 @@ namespace SS.Bots
             return sp < 0 ? default : s[(sp + 1)..].TrimStart();
         }
 
+        #region Turrets
+
+        /// <summary>Longest range a turret may be given (tiles): the whole map.</summary>
+        private const int MaxTurretRangeTiles = 1024;
+
+        Player? IBotTurrets.SpawnTurret(Arena arena, BotTurretOptions options)
+        {
+            if (arena is null || options is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad) || !ad.Attached)
+                return null;
+
+            if (!IsValidTurret(options, out string? problem))
+            {
+                _logManager.LogA(LogLevel.Warn, nameof(BotsModule), arena, $"Turret not spawned: {problem}.");
+                return null;
+            }
+
+            return SpawnTurret(arena, ad, options, caller: null);
+        }
+
+        bool IBotTurrets.RemoveTurret(Player turret)
+        {
+            if (turret is null || !_turrets.TryGetValue(turret, out TurretState? state)
+                || !state.Arena.TryGetExtraData(_adKey, out ArenaData? ad))
+                return false;
+
+            // The bot list and sim are owned by the arena's thread; remove there.
+            return _arenaLoop.QueueArenaWorkItem(state.Arena, _ =>
+            {
+                Bot? bot = FindBot(ad, turret.Id);
+                if (bot is not null && bot.Player == turret && bot.Turret == state)
+                    RemoveBot(ad, bot, endFake: true);
+            }, state.Arena);
+        }
+
+        bool IBotTurrets.TryGetDamageLeft(Player turret, out int damageLeft)
+        {
+            if (turret is not null && _turrets.TryGetValue(turret, out TurretState? state))
+            {
+                damageLeft = state.DamageLeft;
+                return true;
+            }
+
+            damageLeft = 0;
+            return false;
+        }
+
+        // Whether the options make a turret; if not, what is wrong with them.
+        private static bool IsValidTurret(BotTurretOptions o, out string? problem)
+        {
+            problem = o.Damage <= 0 ? "its damage must be at least 1"
+                : !o.Bullets && !o.Bombs ? "it has nothing to fire (neither bullets nor bombs)"
+                : o.RangeTiles < 1 ? "its range must be at least 1 tile"
+                : o.BombRangeTiles < 0 ? "its bomb range cannot be negative"
+                : o.Repels < 0 ? "its repel count cannot be negative"
+                : o.X < 0 || o.X > 1023 || o.Y < 0 || o.Y > 1023 ? $"its position ({o.X},{o.Y}) is off the map"
+                : o.Freq < 0 || o.Freq > 9999 ? $"its freq {o.Freq} is not 0-9999"
+                : o.Ship == ShipType.Spec ? "a spectator cannot be a turret"
+                : null;
+            return problem is null;
+        }
+
+        /// <summary>
+        /// Puts a turret into the arena: its fake player now (on this thread), its ship into the sim on the arena's
+        /// thread — added, made a turret pinned at the centre of its tile, its repels set to the count asked for.
+        /// </summary>
+        /// <param name="caller">Who to tell how it went (a command's caller); null = log it instead.</param>
+        /// <returns>The turret's player, or null if it could not be made.</returns>
+        private Player? SpawnTurret(Arena arena, ArenaData ad, BotTurretOptions o, Player? caller)
+        {
+            BotProfile profile = ProfileNamed(arena, o.Profile, out _);
+            TurretBrain brain = new(new TurretSettings
+            {
+                Bullets = o.Bullets,
+                Bombs = o.Bombs,
+                RangeTiles = Math.Min(o.RangeTiles, MaxTurretRangeTiles),
+                BombRangeTiles = Math.Min(o.BombRangeTiles, MaxTurretRangeTiles),
+                Repels = o.Repels > 0,
+            }, profile);
+
+            string name = string.IsNullOrWhiteSpace(o.Name) ? "Turret" : o.Name.Trim();
+
+            // As ?spawnbot: create the fake in spectator mode, then put it in its ship, which is what makes clients
+            // draw it.
+            Player? botPlayer = _fake.CreateFakePlayer(name, arena, ShipType.Spec, o.Freq);
+            if (botPlayer is null)
+            {
+                ReportTurret(arena, caller, $"could not create the turret '{name}'.", LogLevel.Warn);
+                return null;
+            }
+
+            _game.SetShipAndFreq(botPlayer, o.Ship, o.Freq);
+
+            TurretState state = new() { Arena = arena, DamageLeft = o.Damage };
+            _turrets[botPlayer] = state;
+
+            // The centre of its tile, in pixels.
+            C2S_PositionPacket spawn = new() { X = (short)(o.X * 16 + 8), Y = (short)(o.Y * 16 + 8) };
+            string description = $"{(o.Bullets && o.Bombs ? "bullets+bombs" : o.Bullets ? "bullets" : "bombs")}, range {o.RangeTiles}"
+                + (o.Bullets && o.Bombs ? $" (bombs beyond {(o.BombRangeTiles > 0 ? o.BombRangeTiles : Math.Max(1, o.RangeTiles / 2))})" : "")
+                + $", {o.Damage} damage, {o.Repels} repels, {profile.Name}, {o.Ship}, freq {o.Freq}, at ({o.X},{o.Y})";
+
+            if (!_arenaLoop.QueueArenaWorkItem(arena, _ =>
+            {
+                EnsureWorld(arena, ad);
+                if (ad.World is not ReplayController world)
+                {
+                    FailTurret("could not build a physics world (client settings unavailable for this arena)");
+                    return;
+                }
+
+                int slot = world.GetOrAllocateShipSlot(new ID(botPlayer.Id));
+                if (slot <= 0)
+                {
+                    FailTurret("the simulation has no ship slot left in this arena");
+                    return;
+                }
+
+                uint tick = world.CurrentTick + 1;
+                PhysicsCommand add = PhysicsAdapter.ShipAddCommand(slot, tick, botPlayer.Id, o.Ship, o.Freq, in spawn);
+                world.EnqueueCommand(add);
+                world.EnqueueCommand(PhysicsAdapter.TurretCommand(slot, tick, o.Damage, pinned: true, add.Position));
+
+                // Exactly the repels asked for, whatever the ship starts with: all taken away, then that many given
+                // (up to the ship's maximum).
+                world.EnqueueCommand(PhysicsAdapter.PrizeAwardCommand(slot, tick, QS.Networking.Protocols.Game.Enums.PrizeTypes.Repel, 255, negative: true));
+                if (o.Repels > 0)
+                    world.EnqueueCommand(PhysicsAdapter.PrizeAwardCommand(slot, tick, QS.Networking.Protocols.Game.Enums.PrizeTypes.Repel, o.Repels, negative: false));
+
+                ad.AddedShipIds.Add(botPlayer.Id);
+                ad.PlayerById[botPlayer.Id] = botPlayer;
+                ad.Bots.Add(new Bot { Player = botPlayer, ShipSlot = slot, Brain = brain, SimShip = o.Ship, SimFreq = o.Freq, Turret = state });
+                Volatile.Write(ref ad.RosterChanged, 1);
+
+                ReportTurret(arena, caller, $"spawned turret '{name}' ({description}).", LogLevel.Info);
+            }, arena))
+            {
+                FailTurret("could not queue the spawn on the arena's thread");
+                return null;
+            }
+
+            return botPlayer;
+
+            void FailTurret(string why)
+            {
+                _turrets.TryRemove(botPlayer, out _);
+                _fake.EndFaked(botPlayer);
+                ReportTurret(arena, caller, $"turret '{name}' not spawned: {why}.", LogLevel.Warn);
+            }
+        }
+
+        // Tells a command's caller how a turret spawn went, or logs it when there is none.
+        private void ReportTurret(Arena arena, Player? caller, string message, LogLevel level)
+        {
+            if (caller is not null)
+                _chat.SendMessage(caller, $"Bots: {message}");
+            else
+                _logManager.LogA(level, nameof(BotsModule), arena, $"Turrets: {message}");
+        }
+
+        // Each pump: the damage each turret can still take (for IBotTurrets.TryGetDamageLeft), and the destroyed ones
+        // removed once their explosion has played (the death countdown has run out). Arena thread.
+        private void UpdateTurrets(ArenaData ad, ReplayController world)
+        {
+            List<Bot>? gone = null;
+            foreach (Bot bot in ad.Bots)
+            {
+                if (bot.Turret is not TurretState turret)
+                    continue;
+
+                ref readonly ShipState s = ref world.Canonical.Ships[bot.ShipSlot];
+                if (!turret.Destroyed)
+                {
+                    if (s.IsTurret) // not before the sim has taken the turret command
+                        turret.DamageLeft = (int)Math.Min(int.MaxValue, (s.TurretDamageLeft1000 + 999) / 1000);
+                }
+                else if (s.DeathRemainingTimer == 0)
+                {
+                    (gone ??= []).Add(bot);
+                }
+            }
+
+            if (gone is not null)
+                foreach (Bot bot in gone)
+                    RemoveBot(ad, bot, endFake: true);
+        }
+
+        // The named bot profile (easy, medium, hard, or an arena [BotProfile-<name>] section); the arena's medium if the
+        // name is null or not a profile. `known` = the name was one.
+        private BotProfile ProfileNamed(Arena arena, string? name, out bool known)
+        {
+            known = false;
+            if (!string.IsNullOrWhiteSpace(name) && arena.Cfg is ConfigHandle ch
+                && BotProfileConfig.TryGet(_configManager, ch, name.Trim(), out BotProfile named))
+            {
+                known = true;
+                return named;
+            }
+
+            ReadOnlySpan<char> medium = "medium";
+            return TakeProfile(arena, ref medium);
+        }
+
+        // "bullets" (or "guns"), "bombs" or "both".
+        private static bool TryParseTurretWeapons(ReadOnlySpan<char> text, out bool bullets, out bool bombs)
+        {
+            text = text.Trim();
+            bullets = text.Equals("bullets", StringComparison.OrdinalIgnoreCase) || text.Equals("guns", StringComparison.OrdinalIgnoreCase)
+                || text.Equals("both", StringComparison.OrdinalIgnoreCase);
+            bombs = text.Equals("bombs", StringComparison.OrdinalIgnoreCase) || text.Equals("both", StringComparison.OrdinalIgnoreCase);
+            return bullets || bombs;
+        }
+
+        [CommandHelp(
+            Targets = CommandTarget.None,
+            Args = "<damage> [weapons=bullets|bombs|both] [range=<tiles>] [bombrange=<tiles>] [repels=<n>] [profile=<name>] [ship=<ship>] [freq=<freq>] [<name>]",
+            Description = """
+                Places a turret at your position (the map centre if you are spectating): a bot that
+                never moves, turns to the nearest enemy within range and fires at it. It dies only
+                once it has taken <damage> damage; hits do not lower its energy, which only decides
+                when it can fire. A destroyed turret is gone for good.
+                weapons: bullets (the default), bombs, or both: bullets within bombrange, bombs beyond.
+                range: how far it fires, in tiles (default 30). bombrange: default half the range.
+                repels: how many repels it gets (default 0, up to the ship's maximum); it repels fire
+                on its way while it has any. profile: easy, medium (default), hard, or an arena
+                [BotProfile-<name>] section: its aim. ship: a ship's name or first three letters or
+                more (default Warbird). freq: 0 to 9999, default 0; it fires at other freqs.
+                name: the rest of the line, default Turret.
+                Example: ?spawnturret 3000 weapons=both range=40 repels=2 freq=1 North Gun
+                Only works in arenas that attach SS.Bots.BotsModule. ?killbots removes turrets too.
+                """)]
+        private void Command_spawnturret(ReadOnlySpan<char> commandName, ReadOnlySpan<char> parameters, Player player, ITarget target)
+        {
+            Arena? arena = player.Arena;
+            if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
+                return;
+
+            if (!ad.Attached)
+            {
+                _chat.SendMessage(player, "Bots: this arena has no bots. Add SS.Bots.BotsModule to its Modules:AttachModules.");
+                return;
+            }
+
+            ReadOnlySpan<char> parms = parameters.Trim();
+            if (!int.TryParse(PeekToken(parms), out int damage) || damage <= 0)
+            {
+                _chat.SendMessage(player, "Bots: give the turret's damage first (how much damage destroys it), e.g. ?spawnturret 3000.");
+                return;
+            }
+            parms = PopToken(parms);
+
+            // The position it is placed at: the caller's tile, or the map centre for a spectator.
+            short x = player.Position.X != 0 ? (short)(player.Position.X / 16) : (short)512;
+            short y = player.Position.Y != 0 ? (short)(player.Position.Y / 16) : (short)512;
+            BotTurretOptions options = new() { X = x, Y = y, Damage = damage };
+
+            // key=value options, then the name.
+            while (PeekToken(parms) is { Length: > 0 } token && token.IndexOf('=') is int eq and > 0)
+            {
+                ReadOnlySpan<char> key = token[..eq];
+                ReadOnlySpan<char> value = token[(eq + 1)..];
+                bool ok = true;
+                if (key.Equals("weapons", StringComparison.OrdinalIgnoreCase))
+                {
+                    ok = TryParseTurretWeapons(value, out bool bullets, out bool bombs);
+                    options = options with { Bullets = bullets, Bombs = bombs };
+                }
+                else if (key.Equals("range", StringComparison.OrdinalIgnoreCase))
+                {
+                    ok = int.TryParse(value, out int range);
+                    options = options with { RangeTiles = range };
+                }
+                else if (key.Equals("bombrange", StringComparison.OrdinalIgnoreCase))
+                {
+                    ok = int.TryParse(value, out int bombRange);
+                    options = options with { BombRangeTiles = bombRange };
+                }
+                else if (key.Equals("repels", StringComparison.OrdinalIgnoreCase))
+                {
+                    ok = int.TryParse(value, out int repels);
+                    options = options with { Repels = repels };
+                }
+                else if (key.Equals("profile", StringComparison.OrdinalIgnoreCase))
+                {
+                    ProfileNamed(arena, value.ToString(), out ok);
+                    options = options with { Profile = value.ToString() };
+                }
+                else if (key.Equals("ship", StringComparison.OrdinalIgnoreCase))
+                {
+                    ok = TryParseShip(value, out ShipType ship);
+                    options = options with { Ship = ship };
+                }
+                else if (key.Equals("freq", StringComparison.OrdinalIgnoreCase))
+                {
+                    ok = short.TryParse(value, out short freq);
+                    options = options with { Freq = freq };
+                }
+                else
+                {
+                    _chat.SendMessage(player, $"Bots: unknown turret option '{key}'. See ?help spawnturret.");
+                    return;
+                }
+
+                if (!ok)
+                {
+                    _chat.SendMessage(player, $"Bots: '{value}' is not a valid {key}. See ?help spawnturret.");
+                    return;
+                }
+
+                parms = PopToken(parms);
+            }
+
+            options = options with { Name = parms.Trim().ToString() };
+            if (!IsValidTurret(options, out string? problem))
+            {
+                _chat.SendMessage(player, $"Bots: turret not spawned: {problem}.");
+                return;
+            }
+
+            SpawnTurret(arena, ad, options, caller: player);
+        }
+
+        [ConfigHelp("Turrets", "Placements", ConfigScope.Arena,
+            Description = "Turrets placed when the arena starts, as a comma-separated list of names. Each name has a " +
+                "[Turret-<name>] section: X, Y (tiles, required), Damage (energy it takes to destroy it, required), " +
+                "Weapons (bullets, bombs or both; default bullets), Range (tiles, default 30), BombRange (tiles: with " +
+                "both, bombs beyond it; default half the range), Repels (default 0), Profile (easy, medium, hard or a " +
+                "[BotProfile-<name>] section; default medium), Ship (default Warbird), Freq (default 0), Name " +
+                "(default Turret). Needs SS.Bots.BotsModule attached to the arena.")]
+        private void SpawnConfigTurrets(Arena arena)
+        {
+            if (!arena.TryGetExtraData(_adKey, out ArenaData? ad) || !ad.Attached || arena.Cfg is not ConfigHandle ch)
+                return;
+
+            string? placements = _configManager.GetStr(ch, "Turrets", "Placements");
+            if (string.IsNullOrWhiteSpace(placements))
+                return;
+
+            int spawned = 0;
+            foreach (string placement in placements.Split([',', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!TryReadTurretPlacement(arena, ch, placement, out BotTurretOptions? options, out string? problem))
+                {
+                    _logManager.LogA(LogLevel.Warn, nameof(BotsModule), arena, $"Turrets: [Turret-{placement}] not placed: {problem}.");
+                    continue;
+                }
+
+                if (SpawnTurret(arena, ad, options, caller: null) is not null)
+                    spawned++;
+            }
+
+            _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena, $"Turrets: placing {spawned} turret(s) from the arena's config.");
+        }
+
+        // A [Turret-<name>] section, as turret options.
+        private bool TryReadTurretPlacement(Arena arena, ConfigHandle ch, string placement,
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out BotTurretOptions? options, out string? problem)
+        {
+            options = null;
+            string section = $"Turret-{placement}";
+
+            int x = _configManager.GetInt(ch, section, "X", -1);
+            int y = _configManager.GetInt(ch, section, "Y", -1);
+            int damage = _configManager.GetInt(ch, section, "Damage", 0);
+            if (x < 0 || y < 0)
+            {
+                problem = "X and Y (tiles) are required";
+                return false;
+            }
+
+            bool bullets = true, bombs = false;
+            string? weapons = _configManager.GetStr(ch, section, "Weapons");
+            if (!string.IsNullOrWhiteSpace(weapons) && !TryParseTurretWeapons(weapons, out bullets, out bombs))
+            {
+                problem = $"Weapons '{weapons}' is not bullets, bombs or both";
+                return false;
+            }
+
+            ShipType ship = ShipType.Warbird;
+            string? shipName = _configManager.GetStr(ch, section, "Ship");
+            if (!string.IsNullOrWhiteSpace(shipName) && !TryParseShip(shipName.Trim(), out ship))
+            {
+                problem = $"Ship '{shipName}' is not a ship";
+                return false;
+            }
+
+            string? profile = _configManager.GetStr(ch, section, "Profile");
+            if (!string.IsNullOrWhiteSpace(profile))
+            {
+                ProfileNamed(arena, profile, out bool known);
+                if (!known)
+                {
+                    problem = $"Profile '{profile}' is not easy, medium, hard or a [BotProfile-{profile.Trim()}] section";
+                    return false;
+                }
+            }
+
+            options = new BotTurretOptions
+            {
+                X = (short)Math.Min(x, short.MaxValue),
+                Y = (short)Math.Min(y, short.MaxValue),
+                Damage = damage,
+                Bullets = bullets,
+                Bombs = bombs,
+                RangeTiles = _configManager.GetInt(ch, section, "Range", 30),
+                BombRangeTiles = _configManager.GetInt(ch, section, "BombRange", 0),
+                Repels = _configManager.GetInt(ch, section, "Repels", 0),
+                Profile = profile,
+                Ship = ship,
+                Freq = (short)Math.Clamp(_configManager.GetInt(ch, section, "Freq", 0), short.MinValue, short.MaxValue),
+                Name = _configManager.GetStr(ch, section, "Name"),
+            };
+            if (IsValidTurret(options, out problem))
+                return true;
+            options = null;
+            return false;
+        }
+
+        #endregion
+
         [CommandHelp(
             Targets = CommandTarget.None,
             Args = null,
-            Description = "Removes every server-side bot in your arena (those from ?spawnbot and ?loadtest).")]
+            Description = "Removes every server-side bot in your arena (those from ?spawnbot, ?spawnturret, ?loadtest and turret placements).")]
         private void Command_killbots(ReadOnlySpan<char> commandName, ReadOnlySpan<char> parameters, Player player, ITarget target)
         {
             Arena? arena = player.Arena;
@@ -2650,6 +3113,9 @@ namespace SS.Bots
             ad.PlayerById.Remove(id);
             ad.AddedShipIds.Remove(id);
             Volatile.Write(ref ad.RosterChanged, 1);
+
+            if (bot.Turret is not null)
+                _turrets.TryRemove(bot.Player, out _);
 
             if (endFake)
                 _fake.EndFaked(bot.Player);
@@ -3001,6 +3467,19 @@ namespace SS.Bots
             public int LastSentDirection;
             public uint LastSentFlashTick;
             public uint LastSentThrustChangeTick;
+
+            // Set for a turret (IBotTurrets / ?spawnturret / [Turrets] placements): the state other threads read.
+            public TurretState? Turret;
+        }
+
+        /// <summary>A turret's state as other threads see it (<see cref="IBotTurrets"/>). Written on the arena's thread.</summary>
+        private sealed class TurretState
+        {
+            public required Arena Arena;
+            /// <summary>The damage it can still take, in whole energy, as of the arena's last pump.</summary>
+            public volatile int DamageLeft;
+            /// <summary>It has taken all its damage and died; it is removed once its explosion has played.</summary>
+            public bool Destroyed;
         }
 
         // What the sim was last told about a real player's ship: its ship and freq (to tell which server changes
@@ -3077,6 +3556,10 @@ namespace SS.Bots
             /// exists in every arena, but only an attached arena runs the sim and feeds it players, so bots are only
             /// spawned in one. Set in AttachModule; cleared by the reset in DetachModule.</summary>
             public bool Attached;
+
+            /// <summary>Whether the turrets the arena's config places ([Turrets] Placements) have been queued for
+            /// spawning. Set by the first pump of a running arena; cleared by the reset in DetachModule.</summary>
+            public bool ConfigTurretsQueued;
 
             /// <summary>Bots whose carried-flag count the server's flag game has just changed. Filled by the
             /// flag callbacks (any thread), drained by the pump, which sends the sim the new count.</summary>
@@ -3278,6 +3761,7 @@ namespace SS.Bots
                 ActiveBricks.Clear();
                 WarnedBricksFull = false;
                 Attached = false;
+                ConfigTurretsQueued = false;
                 World = null;
                 EventCollector = null;
                 Nav = null;
