@@ -35,9 +35,12 @@ namespace SS.Bots
     ///   <item><term>DecisionNoise</term><description>% of random noise on each action's score.</description></item>
     ///   <item><term>ValueShots</term><description>1 = hold shots not worth their energy.</description></item>
     ///   <item><term>LowEnergyCostWeight</term><description>% extra weight on a shot's energy as energy runs low (with ValueShots).</description></item>
-    ///   <item><term>FreeShotEnergy</term><description>Energy %, at or above which shots count as free (with ValueShots; 0 = never).</description></item>
+    ///   <item><term>FreeShotEnergy</term><description>Energy %, at or above which shots count as free: no ValueShots or MinHitChance hold, and a bomb goes out where the guns' line misses, whatever it costs; below it MinHitChance applies in step with the energy spent (0 = never free).</description></item>
     ///   <item><term>FireReserve</term><description>Energy % a shot may not take the bot below, except a bomb that finishes the target (0 = off).</description></item>
-    ///   <item><term>MinHitChance</term><description>Least % chance a shot must have of connecting by the time it arrives, the target dodging (0 = off).</description></item>
+    ///   <item><term>MinHitChance</term><description>Least % chance a shot must have of connecting by the time it arrives, the target dodging; all of it at empty energy with FreeShotEnergy, half against a target being finished (0 = off).</description></item>
+    ///   <item><term>RetreatEnergy</term><description>Energy % below which the bot backs off to RetreatRange until back to ReturnEnergy (0 = off).</description></item>
+    ///   <item><term>ReturnEnergy</term><description>Energy % at which a retreat ends (default 60).</description></item>
+    ///   <item><term>RetreatRange</term><description>Tiles held while retreating (default 60).</description></item>
     ///   <item><term>PreferredRange</term><description>Tiles held from the enemy fought.</description></item>
     ///   <item><term>EngageRange</term><description>Tiles within which the bot fights rather than closes in.</description></item>
     ///   <item><term>HitChanceReaction</term><description>Ticks a target is assumed to take to start dodging, in the bot's hit chances (default: fitted to league recordings per weapon).</description></item>
@@ -45,7 +48,7 @@ namespace SS.Bots
     ///   <item><term>BackOffRangeScale</term><description>% of the preferred range held at empty energy (with BackOffStart).</description></item>
     ///   <item><term>LowEnergyBackOff</term><description>Energy % below which the range is half again (without BackOffStart; 0 = off).</description></item>
     ///   <item><term>LowEnergyBackOffUnthreatened</term><description>That %, while the target does not threaten the bot.</description></item>
-    ///   <item><term>FinishTargetEnergy</term><description>Target energy % below which the bot closes in to finish (0 = off).</description></item>
+    ///   <item><term>FinishTargetEnergy</term><description>Target energy % below which (and below the bot's own) the bot closes in to finish, its MinHitChance halved (0 = off).</description></item>
     ///   <item><term>FinishRange</term><description>Tiles closed to when finishing.</description></item>
     ///   <item><term>JukeTicks</term><description>Ticks per juke stretch (0 = off).</description></item>
     ///   <item><term>JukeOffset</term><description>Ring positions off the aim while juking (10 = square to the enemy).</description></item>
@@ -89,6 +92,9 @@ namespace SS.Bots
             if (Percent(config, ch, section, "FreeShotEnergy") is float free) p = p with { FreeShotEnergyShare = free };
             if (Percent(config, ch, section, "FireReserve") is float reserve) p = p with { FireReserveShare = Math.Clamp(reserve, 0f, 1f) };
             if (Percent(config, ch, section, "MinHitChance") is float minChance) p = p with { MinHitChance = Math.Clamp(minChance, 0f, 1f) };
+            if (Percent(config, ch, section, "RetreatEnergy") is float retreat) p = p with { RetreatEnergyShare = Math.Clamp(retreat, 0f, 1f) };
+            if (Percent(config, ch, section, "ReturnEnergy") is float returnAt) p = p with { ReturnEnergyShare = Math.Clamp(returnAt, 0f, 1f) };
+            if (Int(config, ch, section, "RetreatRange") is int retreatRange) p = p with { RetreatRangeTiles = Math.Max(1, retreatRange) };
             if (Int(config, ch, section, "PreferredRange") is int range) p = p with { PreferredRangeTiles = Math.Max(1, range) };
             if (Int(config, ch, section, "EngageRange") is int engage) p = p with { EngageRangeTiles = Math.Max(1, engage) };
             if (Int(config, ch, section, "HitChanceReaction") is int hitReaction) p = p with { HitChanceReactionTicks = Math.Max(0, hitReaction) };
