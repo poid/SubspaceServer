@@ -11,7 +11,8 @@ the middle lanes is worth building. Two costs are in tension:
 
 ## The metric
 
-Each arena with a live sim logs once a second (temporary `REWIND` diagnostic):
+Each arena with a live sim and `Bots:Diagnostics = 1` in its config (off by default) logs once a second (temporary
+`REWIND` diagnostic):
 
 ```
 REWIND rebuilds/s=<n> refused/s=<n> maxLate=<t>t (<ms>ms) lanes=[<delays>] pump=<n>x<ticks>t/<avg>us avg/<max>us max behind=<t>t skipped=<t>t bricks=<n> think=<t>t send=<t>t bots=<n>

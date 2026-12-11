@@ -66,6 +66,7 @@ privcmd_killfake
 cmd_spawnbot
 cmd_spawnturret
 cmd_killbots
+cmd_botcount
 cmd_loadtest
 privcmd_loadtest
 

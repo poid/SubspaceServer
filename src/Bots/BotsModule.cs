@@ -1,7 +1,8 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;             // Stopwatch (per-pump timing diagnostic)
+using System.Collections.Immutable;
+using System.Diagnostics;            // Stopwatch (per-pump timing diagnostic)
 using System.Text;                    // StringBuilder (staleness histogram report)
 using Microsoft.Extensions.ObjectPool;
 using QS.Networking.Protocols.Common; // ID
@@ -13,6 +14,7 @@ using QS.Bots.Ai;                     // BotProfile, BallView, Perception
 using QS.Bots.Brains;                 // OrbitBrain, CombatBrain, BallBrain, StraightBrain
 using QS.Navigation;                  // INavigation, GridNavigation, NavAgent, NavStats, NavGeometry
 using SS.Core;
+using SS.Core.ComponentAdvisors;      // IPlayerPositionAdvisor
 using SS.Core.ComponentCallbacks;
 using SS.Core.ComponentInterfaces;
 using SS.Packets.Game;
@@ -58,7 +60,7 @@ namespace SS.Bots
     /// </para>
     /// </remarks>
     [ModuleInfo("Server-side AI players (bots) driven by the QS physics engine.")]
-    public sealed class BotsModule : IModule, IArenaAttachableModule, IBotTurrets
+    public sealed partial class BotsModule : IModule, IArenaAttachableModule, IBotTurrets
     {
         private readonly IArenaManager _arenaManager;
         private readonly IMainloop _mainloop;
@@ -235,6 +237,7 @@ namespace SS.Bots
             _commandManager.AddCommand("spawnbot", Command_spawnbot);
             _commandManager.AddCommand("spawnturret", Command_spawnturret);
             _commandManager.AddCommand("killbots", Command_killbots);
+            _commandManager.AddCommand("botcount", Command_botcount);
             _commandManager.AddCommand("loadtest", Command_loadtest);
 
             _iBotTurretsToken = broker.RegisterInterface<IBotTurrets>(this);
@@ -249,6 +252,7 @@ namespace SS.Bots
             _commandManager.RemoveCommand("spawnbot", Command_spawnbot);
             _commandManager.RemoveCommand("spawnturret", Command_spawnturret);
             _commandManager.RemoveCommand("killbots", Command_killbots);
+            _commandManager.RemoveCommand("botcount", Command_botcount);
             _commandManager.RemoveCommand("loadtest", Command_loadtest);
 
             SecuritySeedChangedCallback.Unregister(broker, Callback_SecuritySeedChanged);
@@ -273,7 +277,10 @@ namespace SS.Bots
             // The heartbeat runs on the ARENA's thread (IArenaTimer), not the mainloop, so it can touch the
             // arena's game state — including IBalls, which asserts it runs on the arena thread.
             ReadBotSettings(arena, ad);
+            ad.CountConfig = ReadBotCount(arena);
+            ad.LastCountCheck = ServerTick.Now;
 
+            ArenaActionCallback.Register(arena, Callback_ArenaAction);
             PlayerPositionPacketCallback.Register(arena, Callback_PlayerPosition);
             WarpToCallback.Register(arena, Callback_WarpTo);
             BricksPlacedCallback.Register(arena, Callback_BricksPlaced);
@@ -396,6 +403,8 @@ namespace SS.Bots
         {
             ConfigHandle ch = arena.Cfg!;
 
+            ad.Diagnostics = ReadDiagnostics(arena);
+
             int pumpMs = _configManager.GetInt(ch, "Bots", "SimPumpInterval", DefaultSimPumpMs);
             pumpMs = Math.Clamp((pumpMs / MsPerSimTick) * MsPerSimTick, MsPerSimTick, 100); // multiple of a tick, [10,100]
             if (pumpMs < MsPerSimTick) pumpMs = MsPerSimTick;
@@ -491,6 +500,13 @@ namespace SS.Bots
             ad.StaleBuckets = new long[slices + 1]; // + overflow (staler than the horizon)
         }
 
+        [ConfigHelp<bool>("Bots", "Diagnostics", ConfigScope.Arena, Default = false,
+            Description = "Whether to log what the bots and their sim are doing, for debugging and load tests: each second " +
+                "a REWIND line (rollbacks and what the sim costs), the ball, and, with 8 bots or fewer, each bot's state " +
+                "and surroundings; and every hit, bomb and bot death. That is hundreds of MB a day for each arena with " +
+                "bots. Changes apply at once.")]
+        private bool ReadDiagnostics(Arena arena) => _configManager.GetBool(arena.Cfg!, "Bots", "Diagnostics", false);
+
         // Parses a "0,15,30,50,70" lane list into sorted, deduped, ascending tick delays with 0 guaranteed
         // present (the canonical lane). Falls back to the default on empty/garbage so a typo can't disable bots.
         private uint[] ParseLanes(string? text)
@@ -540,6 +556,7 @@ namespace SS.Bots
             // (a running tick, plus any spawn/kill work items) before touching the bot state here on the
             // mainloop. After the drain the arena's thread is no longer a writer, so this teardown is safe.
             _arenaTimer.ClearTimer<Arena>(arena, ArenaTimer_Pump, arena);
+            ArenaActionCallback.Unregister(arena, Callback_ArenaAction);
             PlayerPositionPacketCallback.Unregister(arena, Callback_PlayerPosition);
             WarpToCallback.Unregister(arena, Callback_WarpTo);
             BricksPlacedCallback.Unregister(arena, Callback_BricksPlaced);
@@ -731,6 +748,9 @@ namespace SS.Bots
                 ad.ConfigTurretsQueued = true;
                 _mainloop.QueueMainWorkItem(SpawnConfigTurrets, arena);
             }
+
+            // The bots the arena keeps by itself ([Bots] Count), once a second.
+            MaintainBotCount(ad, arena);
 
             if (ad.World is null)
                 return true; // keep the timer alive; nothing to simulate yet
@@ -1036,7 +1056,8 @@ namespace SS.Bots
             // freq, fire state) and how close enemy bullets get. fq==tgtFq would mean teammates (no hits).
             // nWpn is the nearest ENEMY bullet in px: near the ~18px hit box with no WeaponHit => collision
             // scan; never close => bullets never reach the ship (spawn/travel/aim). ~1/sec (100 ticks).
-            if (world.CurrentTick - ad.LastDiagTick >= 100)
+            // Only with Bots:Diagnostics on. (The first report after it is turned on covers all the time it was off.)
+            if (ad.Diagnostics && world.CurrentTick - ad.LastDiagTick >= 100)
             {
                 ad.LastDiagTick = world.CurrentTick;
 
@@ -1629,6 +1650,10 @@ namespace SS.Bots
             long simTickOfNow = (long)simNow + ad.TickDebt;
             long oldestTick = (long)simNow - world.MaxDelay + 1; // the deepest lane can still take this tick
 
+            // Who may be kept from whom (a match from everyone outside it), as the Game module asks for each player it
+            // sends a position to. The bots are sent none, so it is asked for them here.
+            ImmutableArray<IPlayerPositionAdvisor> advisors = arena.GetAdvisors<IPlayerPositionAdvisor>();
+
             while (ad.PositionInputs.TryDequeue(out PositionInput input))
             {
                 // Rewind: the packet describes where the player was at packet.Time (a ServerTick synced to the
@@ -1670,6 +1695,15 @@ namespace SS.Bots
                     continue;
 
                 int externalId = player.Id;
+
+                // A player the bots may not see (one in a match, where public play is kept apart) is not in their sim
+                // either: they would hunt a ship that cannot see them, and its shots would kill them.
+                if (IsHiddenFromBots(ad, advisors, player, in input.Packet))
+                {
+                    RemoveHiddenShip(ad, world, externalId, tick);
+                    continue;
+                }
+
                 int slot = world.GetOrAllocateShipSlot(new ID(externalId));
                 if (slot <= 0)
                 {
@@ -1718,6 +1752,37 @@ namespace SS.Bots
                 if (input.Packet.Weapon.Type != WeaponCodes.Null)
                     world.EnqueueCommand(PhysicsAdapter.RemoteWeaponFireCommand(slot, tick, in input.Packet));
             }
+        }
+
+        // Whether the arena keeps a real player's positions from the bots. All bots stand outside any match, so one
+        // answers for all.
+        private bool IsHiddenFromBots(ArenaData ad, ImmutableArray<IPlayerPositionAdvisor> advisors, Player player, ref readonly C2S_PositionPacket position)
+        {
+            if (advisors.IsDefaultOrEmpty || ad.Bots.Count == 0)
+                return false;
+
+            _playerData.Lock(); // as the advisors are promised
+            try
+            {
+                return IsHiddenFrom(advisors, player, ad.Bots[0].Player, position);
+            }
+            finally
+            {
+                _playerData.Unlock();
+            }
+        }
+
+        // Takes the ship of a player the bots may no longer see out of the sim, if it has one. The slot is kept for the
+        // player's return, as for one gone to spectator mode; it is let go when the player leaves (DrainDepartures).
+        private static void RemoveHiddenShip(ArenaData ad, ReplayController world, int id, uint tick)
+        {
+            if (!ad.AddedShipIds.Remove(id))
+                return;
+
+            int slot = world.TryGetShipSlot(new ID(id));
+            if (slot > 0)
+                world.EnqueueCommand(PhysicsAdapter.ShipRemoveCommand(slot, tick, byServer: true));
+            ad.RealPlayers.Remove(id);
         }
 
         // Applies the ship and freq changes the server made since the last pump (Callback_ShipFreqChange), as the
@@ -1806,16 +1871,14 @@ namespace SS.Bots
                     continue;
                 }
 
-                if (!ad.AddedShipIds.Remove(id))
-                {
-                    ad.RealPlayers.Remove(id);
-                    continue; // no ship in the sim (a spectator, or already gone)
-                }
-
+                // A spectator, or a player hidden from the bots, has no ship in the sim, but the slot it last had is still
+                // kept for it.
+                bool hasShip = ad.AddedShipIds.Remove(id);
                 int slot = world.TryGetShipSlot(new ID(id));
                 if (slot > 0)
                 {
-                    world.EnqueueCommand(PhysicsAdapter.ShipRemoveCommand(slot, SimTickOf(ad, world, now, departure.Time), byServer: true));
+                    if (hasShip)
+                        world.EnqueueCommand(PhysicsAdapter.ShipRemoveCommand(slot, SimTickOf(ad, world, now, departure.Time), byServer: true));
                     world.ReleaseShipSlot(new ID(id)); // held for one more horizon, for its late packets
                 }
                 ad.RealPlayers.Remove(id);
@@ -2017,8 +2080,9 @@ namespace SS.Bots
                         // victims too (not just bullets), so a prox bomb that actually hurts a ship in our
                         // authoritative sim shows up here — if the bomb "eats" visually but no HIT line names
                         // the nearby ship, our blast didn't include it.
-                        _logManager.LogM(LogLevel.Info, nameof(BotsModule),
-                            $"HIT victim={e.PrimaryId.Int} firer={e.SecondaryId.Int} wpn={(WeaponTypes)e.IntA} dmg1000={e.IntB}");
+                        if (ad.Diagnostics)
+                            _logManager.LogM(LogLevel.Info, nameof(BotsModule),
+                                $"HIT victim={e.PrimaryId.Int} firer={e.SecondaryId.Int} wpn={(WeaponTypes)e.IntA} dmg1000={e.IntB}");
                         // DIAG (temporary): BOTCOMBAT hits — damage a bot's weapon did (a bomb counts once per ship
                         // its blast reaches).
                         if (FindBot(ad, e.SecondaryId.Int) is Bot hitter)
@@ -2042,8 +2106,9 @@ namespace SS.Bots
                         // PrimaryId=firer, SecondaryId=bombId, IntA=weaponLevel, IntB=shrapCount. This only
                         // marks THAT a detonation happened and by whom; per-victim damage comes through the
                         // WeaponHit events above.
-                        _logManager.LogM(LogLevel.Info, nameof(BotsModule),
-                            $"BOMB detonated firer={e.PrimaryId.Int} bomb={e.SecondaryId.Int} level={e.IntA} shrap={e.IntB}");
+                        if (ad.Diagnostics)
+                            _logManager.LogM(LogLevel.Info, nameof(BotsModule),
+                                $"BOMB detonated firer={e.PrimaryId.Int} bomb={e.SecondaryId.Int} level={e.IntA} shrap={e.IntB}");
                         break;
 
                     // (EventKind.BrickPlaced is deliberately not handled: bricks reach the nav overlay from
@@ -2132,8 +2197,9 @@ namespace SS.Bots
                 killer = attacker;
 
             // DIAG (temporary): confirm attribution.
-            _logManager.LogM(LogLevel.Info, nameof(BotsModule),
-                $"DEATH {victim.Name} killed by {(killer?.Name ?? "<self/env>")} bounty={bounty}");
+            if (ad.Diagnostics)
+                _logManager.LogM(LogLevel.Info, nameof(BotsModule),
+                    $"DEATH {victim.Name} killed by {(killer?.Name ?? "<self/env>")} bounty={bounty}");
 
             _game.FakeDeath(victim, killer ?? victim, bounty);
 
@@ -3060,7 +3126,11 @@ namespace SS.Bots
         [CommandHelp(
             Targets = CommandTarget.None,
             Args = null,
-            Description = "Removes every server-side bot in your arena (those from ?spawnbot, ?spawnturret, ?loadtest and turret placements).")]
+            Description = """
+                Removes every server-side bot in your arena (those from ?spawnbot, ?spawnturret, ?loadtest, turret
+                placements and the arena's bot count). An arena with a bot count stops keeping bots until
+                ?botcount reset, or until it restarts.
+                """)]
         private void Command_killbots(ReadOnlySpan<char> commandName, ReadOnlySpan<char> parameters, Player player, ITarget target)
         {
             Arena? arena = player.Arena;
@@ -3071,8 +3141,15 @@ namespace SS.Bots
             Player caller = player;
             if (!_arenaLoop.QueueArenaWorkItem(arena, _ =>
             {
+                // The bots the arena keeps by itself would be back within a second: stop keeping them, and call off any
+                // on their way.
+                bool kept = (ad.CountOverride >= 0 ? ad.CountOverride : ad.CountConfig?.Count ?? 0) > 0;
+                if (kept)
+                    ad.CountOverride = 0;
+                ad.CountRequest = null;
+
                 int count = RemoveAllBots(ad);
-                _chat.SendMessage(caller, $"Bots: removed {count} bot(s).");
+                _chat.SendMessage(caller, $"Bots: removed {count} bot(s).{(kept ? " The arena's bot count is now 0; ?botcount reset brings its bots back." : "")}");
             }, arena))
             {
                 _chat.SendMessage(player, "Bots: could not queue the removal on the arena's thread.");
@@ -3470,6 +3547,9 @@ namespace SS.Bots
 
             // Set for a turret (IBotTurrets / ?spawnturret / [Turrets] placements): the state other threads read.
             public TurretState? Turret;
+
+            // Set for one of the bots the arena keeps by itself ([Bots] Count): what it is and its place among them.
+            public StandingBot? Standing;
         }
 
         /// <summary>A turret's state as other threads see it (<see cref="IBotTurrets"/>). Written on the arena's thread.</summary>
@@ -3560,6 +3640,34 @@ namespace SS.Bots
             /// <summary>Whether the turrets the arena's config places ([Turrets] Placements) have been queued for
             /// spawning. Set by the first pump of a running arena; cleared by the reset in DetachModule.</summary>
             public bool ConfigTurretsQueued;
+
+            /// <summary>Whether to log the debugging lines (Bots:Diagnostics). Read at AttachModule and when the arena's
+            /// config changes.</summary>
+            public volatile bool Diagnostics;
+
+            /// <summary>The bots the arena keeps by itself ([Bots] Count): its settings. Read at AttachModule and when the
+            /// arena's config changes. Arena-thread owned after that.</summary>
+            public BotCountConfig? CountConfig;
+
+            /// <summary>The count ?botcount (or ?killbots: 0) has put in place of the config's, or -1. Arena-thread
+            /// owned.</summary>
+            public int CountOverride = -1;
+
+            /// <summary>When the count was last checked. Arena-thread owned.</summary>
+            public ServerTick LastCountCheck;
+
+            /// <summary>No bots are added for CountHoldTicks from CountHoldSince, after the sim could not take one;
+            /// 0 ticks = no hold. Arena-thread owned.</summary>
+            public ServerTick CountHoldSince;
+            public int CountHoldTicks;
+
+            /// <summary>The bots on their way, if any: set by the pump, read by the mainloop making them, cleared once they
+            /// are in (or to call them off).</summary>
+            public volatile BotCountRequest? CountRequest;
+
+            /// <summary>Whether the bots could see each player in a ship, and the freq the player was on then (see
+            /// PlaysAmongBots). Arena-thread owned.</summary>
+            public readonly Dictionary<int, (short Freq, bool Seen)> SeenByBots = new();
 
             /// <summary>Bots whose carried-flag count the server's flag game has just changed. Filled by the
             /// flag callbacks (any thread), drained by the pump, which sends the sim the new count.</summary>
@@ -3762,6 +3870,14 @@ namespace SS.Bots
                 WarnedBricksFull = false;
                 Attached = false;
                 ConfigTurretsQueued = false;
+                Diagnostics = false;
+                CountConfig = null;
+                CountOverride = -1;
+                LastCountCheck = default;
+                CountHoldSince = default;
+                CountHoldTicks = 0;
+                CountRequest = null;
+                SeenByBots.Clear();
                 World = null;
                 EventCollector = null;
                 Nav = null;

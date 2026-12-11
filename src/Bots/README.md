@@ -101,7 +101,7 @@ the engine depending only on the protocol *structs*, not the full networking lib
    ```
 3. Attach per arena — in the arena's conf, add `Bots` to `Modules:AttachModules`.
 4. Grant the command capabilities — the commands are capability-gated like every server command, so
-   add `cmd_spawnbot`, `cmd_spawnturret` and `cmd_killbots` to the appropriate group file in `conf/groupdef.dir/`
+   add `cmd_spawnbot`, `cmd_spawnturret`, `cmd_botcount` and `cmd_killbots` to the appropriate group file in `conf/groupdef.dir/`
    (e.g. `sysop`, alongside `cmd_makefake`). Without this, the commands are silently denied even
    though the module loaded. A public command `?foo` needs `cmd_foo`; a private/targeted one needs
    `privcmd_foo`.
@@ -153,6 +153,45 @@ FinishRange=22
 
 None of these can be judged bot against bot (the offline harness's bots do not dodge like people): they follow what
 league players did, and need checking in live play.
+
+### Bots the arena keeps by itself
+
+With a count in its config, an arena keeps that many bots without anyone spawning them:
+
+```ini
+[Bots]
+; the most bots; 0 (the default) = none
+Count = 6
+; shared evenly over these freqs
+Freqs = 0,1
+; the bots of each freq take these in turn, so every freq gets the same mix
+Profiles = medium,hard
+Ships = warbird,javelin
+; combat or ball
+Brain = combat
+; 1 (the default): each real player in a ship takes the place of one bot, one on the player's own freq if there is one
+MakeRoom = 1
+; 0 (the default): only while someone (spectators included) is in the arena
+WhenEmpty = 0
+```
+
+Once a second the arena's bots are brought to what these ask for: added, removed, or replaced if something else took
+one away (`?killfake`, a move to spectator mode). They are named `Bot 1`, `Bot 2`..., and enter where the arena spawns
+their freq. Config changes apply at once; changing the freqs, profiles, ships or brain replaces the bots, while a
+change inside a `[BotProfile-<name>]` section reaches only bots made after it. Bots from `?spawnbot` and turrets are
+extra: they are neither counted nor removed.
+
+- `?botcount [<count> | reset]` (capability `cmd_botcount`) shows or sets the count until the arena restarts or the
+  config's count changes.
+- `?killbots` also sets the count to 0, or the bots would be back within a second; `?botcount reset` undoes that.
+- `?recyclearena` refuses while there are fake players in the arena: `?killbots` first. The recycled arena goes by its
+  config again.
+- A non-permanent arena with `WhenEmpty = 1` stays open for as long as it has bots.
+
+**Arenas with matches.** Where the match modules keep a match apart from public play (`SS.Matchmaking.Modules.MatchFocus`
+attached), the bots are on the public side: players in a match are not in the bots' sim, and do not take bots' places.
+Such an arena needs `PublicPlayEnabled = 1`, and the bots public play freqs (0 to 9). An arena without `MatchFocus`
+(`duel`) does not keep them apart: the bots would go after the players in its match boxes.
 
 ### Turrets
 
@@ -206,6 +245,13 @@ Damage = 3000
 Weapons = bullets
 Freq = 0
 ```
+
+### Logging
+
+Each arena with bots logs a `BOTCOMBAT` summary once a minute, its bot count changes, and warnings. `Diagnostics = 1` in
+its `[Bots]` section adds the debugging lines: each second `REWIND` (rollbacks and the sim's cost), `BALL`, and with 8
+bots or fewer `CBT`, `DMG`, `NAV` and `MAP` per bot; and every `HIT`, `BOMB` and `DEATH`. That is hundreds of MB a day,
+so it is off by default; it can be switched while the arena runs.
 
 ### Recording games with bots
 
