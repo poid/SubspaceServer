@@ -52,6 +52,10 @@ namespace SS.Bots
     ///   <item><term>FinishRange</term><description>Tiles closed to when finishing.</description></item>
     ///   <item><term>JukeTicks</term><description>Ticks per juke stretch (0 = off).</description></item>
     ///   <item><term>JukeOffset</term><description>Ring positions off the aim while juking (10 = square to the enemy).</description></item>
+    ///   <item><term>FocusFire</term><description>% nearer an enemy a teammate is attacking counts when choosing a target, at most 90 (0 = off: always the nearest enemy).</description></item>
+    ///   <item><term>TeamRange</term><description>Tiles: with no teammate this close, a combat bot rejoins one instead of chasing or retreating alone, unless that means flying past its enemy (0 = off).</description></item>
+    ///   <item><term>OutnumberedBy</term><description>With TeamRange: also break off a fight when outnumbered by this many within engage range (0 = off).</description></item>
+    ///   <item><term>TeammateBlastLimit</term><description>Hold a bomb whose blast would take at least this % of a teammate's energy (0 = off).</description></item>
     /// </list>
     /// </remarks>
     internal static class BotProfileConfig
@@ -106,6 +110,10 @@ namespace SS.Bots
             if (Int(config, ch, section, "FinishRange") is int finishRange) p = p with { FinishRangeTiles = Math.Max(1, finishRange) };
             if (Int(config, ch, section, "JukeTicks") is int jukeTicks) p = p with { JukeTicks = Math.Max(0, jukeTicks) };
             if (Int(config, ch, section, "JukeOffset") is int jukeOffset) p = p with { JukeOffset = Math.Clamp(jukeOffset, -20, 20) };
+            if (Percent(config, ch, section, "FocusFire") is float focusFire) p = p with { FocusFireShare = Math.Clamp(focusFire, 0f, 0.9f) };
+            if (Int(config, ch, section, "TeamRange") is int teamRange) p = p with { TeamRangeTiles = Math.Max(0, teamRange) };
+            if (Int(config, ch, section, "OutnumberedBy") is int outnumberedBy) p = p with { OutnumberedBy = Math.Max(0, outnumberedBy) };
+            if (Percent(config, ch, section, "TeammateBlastLimit") is float blastLimit) p = p with { TeammateBlastLimit = blastLimit };
 
             profile = p;
             return true;

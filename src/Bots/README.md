@@ -119,8 +119,9 @@ played before it existed. Shares and multipliers are in percent. The full key li
 [`BotProfileConfig.cs`](BotProfileConfig.cs).
 
 The svs-league settings (`conf/svs-league/svs-league.conf`) define two, so every arena using them has them:
-`league`, and `league-selective` (the same, but taking only shots with a 30% chance or better at any energy, as about
-one league player in five does). Comments must be on their own lines: text after a value is read as part of it.
+`league`, and `league-selective` (the same without the team settings, but taking only shots with a 30% chance or better
+at any energy, as about one league player in five does). Comments must be on their own lines: text after a value is read
+as part of it.
 
 ```ini
 ; From 18 real 4v4 SVS league matches (the Replay Tool's hitfit, firing and energy modes). Players hold ~28 tiles
@@ -143,12 +144,19 @@ RetreatRange=60
 ; close to 22 tiles on an enemy under 25% (and under the bot's own energy), MinHitChance halved
 FinishTargetEnergy=25
 FinishRange=22
+; with no teammate within 30 tiles, rejoin one rather than chase or retreat alone, or fight on outnumbered; never past
+; the enemy
+TeamRange=30
+OutnumberedBy=1
+; no bomb forecast to take 10% or more of a teammate's energy
+TeammateBlastLimit=10
 ; Also available, off by default:
 ;   ValueShots=1                               hold shots not worth their energy (free at FreeShotEnergy and above)
 ;   JukeTicks=40 with JukeOffset=6             break the line every 40 ticks
 ;   HitChanceReaction=45                       ticks a target takes to start dodging, in hit chances (default: fitted to
 ;                                              league recordings, 4.5 for guns and 28 for prox bombs)
 ;   FireReserve=40                             no shot that leaves the bot under 40% energy, except a finishing bomb
+;   FocusFire=25                               an enemy a teammate is attacking counts as 25% nearer (no gain offline)
 ```
 
 None of these can be judged bot against bot (the offline harness's bots do not dodge like people): they follow what
