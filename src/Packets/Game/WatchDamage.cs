@@ -18,6 +18,15 @@ namespace SS.Packets.Game
         private readonly short damage;
         private readonly byte timestampOffset;
 
+        public DamageData(short attackerPlayerId, WeaponData weaponData, short energy, short damage, byte timestampOffset)
+        {
+            this.attackerPlayerId = LittleEndianConverter.Convert(attackerPlayerId);
+            WeaponData = weaponData;
+            this.energy = LittleEndianConverter.Convert(energy);
+            this.damage = LittleEndianConverter.Convert(damage);
+            this.timestampOffset = timestampOffset;
+        }
+
         #region Helper Properties
 
         /// <summary>

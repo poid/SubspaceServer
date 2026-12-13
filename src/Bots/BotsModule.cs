@@ -582,6 +582,8 @@ namespace SS.Bots
                 arena.ReleaseInterface(ref ad.CarryFlags);
             if (ad.Balls is not null)
                 arena.ReleaseInterface(ref ad.Balls);
+            if (ad.WatchDamage is not null)
+                arena.ReleaseInterface(ref ad.WatchDamage);
 
             ad.World?.SetEventListener(null);
             ((IResettable)ad).TryReset();
@@ -866,6 +868,7 @@ namespace SS.Bots
                             CurrentTick = world.CurrentTick,
                             Agent = bot.Nav,
                             Ball = bot.Ball, // as built at the last Think
+                            Watch = ad.Watch,
                         };
                         long controlStart = Stopwatch.GetTimestamp();
                         d = controlled.Control(in context);
@@ -873,7 +876,8 @@ namespace SS.Bots
                     }
 
                     // Multifire as the brain asks, before this tick's shot. A learned bot that does not say has it off, as in
-                    // training: the sim switches it on with the green, at every spawn. Other brains leave it as it is.
+                    // training: the sim switches it on with the green, at every spawn. A scripted bot says while it fights
+                    // (EngageEnemy); anything else leaves it as it is.
                     if ((d.MultiFire ?? (bot.Brain is LearnedBrain ? false : null)) is bool spread && spread != simShip.MultiFireEnabled)
                         world.EnqueueCommand(PhysicsAdapter.MultiFireCommand(bot.ShipSlot, cmdTick, spread));
 
@@ -940,6 +944,9 @@ namespace SS.Bots
                 long beforeTick = Stopwatch.GetTimestamp();
                 world.Tick(1);
                 ad.SplitSim += Stopwatch.GetTimestamp() - beforeTick;
+
+                // What this tick's fire cost whom, for the bots to judge their enemies' energy by.
+                WatchFight(ad, world, eventsBefore);
 
                 // A bot's shot has to be advertised with the ship as it was on the tick of the shot, which only
                 // this tick's snapshot still holds — so look at this tick's fires now, before the next tick.
@@ -1267,6 +1274,7 @@ namespace SS.Bots
                     CurrentTick = world.CurrentTick,
                     Agent = bot.Nav,
                     Ball = haveBall ? BuildBallView(bot, world, ad.SimBallSlot, in serverBall) : default,
+                    Watch = ad.Watch,
                 };
                 bot.Ball = context.Ball; // reused by the per-tick Control calls until the next Think
                 bot.Decision = bot.Brain.Think(in context);
@@ -1356,6 +1364,21 @@ namespace SS.Bots
                 $"kills={c.Kills} deaths={c.Deaths} per bot-min: kills={c.Kills / minutes / bots:0.00} deaths={c.Deaths / minutes / bots:0.00} " +
                 $"energy/kill={energyPerKill} odds gun/bomb={factors}");
             ad.Combat = default;
+        }
+
+        // Passes the tick just run on to the arena's FightWatch: its hits, then the world as it stands. Runs on the arena
+        // thread, inside the pump.
+        private static void WatchFight(ArenaData ad, ReplayController world, int firstEvent)
+        {
+            if (ad.Watch is not FightWatch watch)
+                return;
+
+            if (ad.EventCollector is PhysicsEventCollector collector)
+                for (int i = firstEvent; i < collector.Events.Count; i++)
+                    if (collector.Events[i] is { Kind: EventKind.WeaponHit } hit)
+                        watch.Hurt(world, hit.PrimaryId, hit.SecondaryId, hit.IntB);
+
+            watch.Observe(world);
         }
 
         // Looks at the events of the tick just run for shots fired by bots (FireCommitted: the bot's fire key
@@ -1737,7 +1760,9 @@ namespace SS.Bots
                 world.EnqueueCommand(PhysicsAdapter.ShipPositionCommand(slot, tick, in input.Packet));
 
                 // And what it says its energy is. The sim's own figure is no use: it does not charge a real player for its
-                // shots. Only the bots that are meant to know are told.
+                // shots. The watch gives it to the player's own team and to bots that are meant to know; a learned bot that
+                // is meant to know is told.
+                ad.Watch?.TellEnergy(slot, input.Packet.Energy * 1000, tick);
                 foreach (Bot bot in ad.Bots)
                     if (bot.Brain is LearnedBrain { SeesEnergy: true } learned)
                         learned.TellEnergy(new ID(externalId), input.Packet.Energy * 1000, tick);
@@ -2071,6 +2096,12 @@ namespace SS.Bots
                         }
                         break;
 
+                    case EventKind.DamageTaken:
+                        // What a client puts in its watch-damage report. A bot has no client, so this reports for it.
+                        if (FindBot(ad, e.PrimaryId.Int) is Bot damaged)
+                            ReportDamage(ad, damaged, world, in e);
+                        break;
+
                     case EventKind.FlagDropRequested:
                         // A bot's client would ask the server to drop its flags (carry timer ran out, hit in a safe
                         // zone, ship reset). The sim keeps them until the server rules; the drop then reaches the sim
@@ -2182,6 +2213,28 @@ namespace SS.Bots
             }
 
             collector.Clear();
+        }
+
+        // Tells whoever is watching a bot's damage (?watchdamage, or a module keeping statistics) of one hit on it. The watch
+        // module's lists belong to the mainloop; here, on the arena thread, only their counts are looked at, to save the trip when
+        // nobody is watching.
+        private void ReportDamage(ArenaData ad, Bot bot, ReplayController world, in EventSink.Entry e)
+        {
+            if (ad.WatchDamage is not IWatchDamage watch || !watch.TryGetWatchCount(bot.Player, out int players, out int callbacks) || players + callbacks <= 0)
+                return;
+
+            // The bot itself, for damage that is nobody's doing (a wormhole), and when the attacker has gone.
+            Player attacker = ad.PlayerById.TryGetValue(e.SecondaryId.Int, out Player? known) ? known : bot.Player;
+            uint age = world.CurrentTick > e.Tick ? world.CurrentTick - e.Tick : 0u;
+            DamageData damage = new(
+                attacker.ArenaSlot,
+                PhysicsAdapter.ToWeaponData((ushort)(e.IntA & 0xFFFF)),
+                energy: (short)(e.IntA >> 16),
+                damage: (short)(e.IntB / 1000),
+                timestampOffset: 0);
+            _mainloop.QueueMainWorkItem(
+                static work => work.Watch.FakeDamage(work.Bot, work.When, [work.Damage]),
+                (Watch: watch, Bot: bot.Player, When: ServerTick.Now - (uint)Math.Max(0, ad.TickDebt) - age, Damage: damage));
         }
 
         private static Bot? FindBot(ArenaData ad, int playerId)
@@ -2475,6 +2528,7 @@ namespace SS.Bots
 
                 ad.EventCollector = new PhysicsEventCollector();
                 ad.World.SetEventListener(ad.EventCollector);
+                ad.Watch = new FightWatch(ad.World.Canonical.MaxShips);
 
                 // The settings the world was just configured with, so SyncSettings can tell when they change. (Read
                 // again rather than passed back: nothing changes them between the two reads on this thread that
@@ -2527,6 +2581,7 @@ namespace SS.Bots
                 // the arena's lifetime and released in DetachModule.
                 ad.CarryFlags = arena.GetInterface<ICarryFlagGame>();
                 ad.Balls = arena.GetInterface<IBalls>();
+                ad.WatchDamage = arena.GetInterface<IWatchDamage>();
             }
         }
 
@@ -3768,6 +3823,10 @@ namespace SS.Bots
             /// <summary>Buffers combat events emitted during <see cref="ReplayController.Tick"/>.</summary>
             public PhysicsEventCollector? EventCollector;
 
+            /// <summary>What has been seen of every ship's energy and of who hit whom, for the bots; built alongside
+            /// <see cref="World"/>. Arena-thread owned.</summary>
+            public FightWatch? Watch;
+
             /// <summary>The arena's navigation service, built alongside <see cref="World"/>.</summary>
             public INavigation? Nav;
 
@@ -3780,6 +3839,10 @@ namespace SS.Bots
             /// detection); we mirror it to this for real clients and record goals via TryReportGoal. Null when
             /// the arena has no balls. Acquired in EnsureWorld, released in Detach.</summary>
             public IBalls? Balls;
+
+            /// <summary>Whom to tell of damage to a bot (see ReportDamage), if the module is loaded. Acquired and released as
+            /// <see cref="Balls"/> is.</summary>
+            public IWatchDamage? WatchDamage;
 
             /// <summary>The sim ball slot once seeded from the server ball, else -1.</summary>
             public int SimBallSlot = -1;
@@ -3936,11 +3999,13 @@ namespace SS.Bots
                 SeenByBots.Clear();
                 World = null;
                 EventCollector = null;
+                Watch = null;
                 Nav = null;
                 SeedsApplied = null;
                 SeedsAppliedAtSkipped = 0;
                 CarryFlags = null; // released in DetachModule (needs the arena broker); nulled here for reuse
                 Balls = null;      // released in DetachModule (needs the arena broker); nulled here for reuse
+                WatchDamage = null; // likewise
                 SimBallSlot = -1;
                 Bots.Clear();
                 AddedShipIds.Clear();

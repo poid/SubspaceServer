@@ -2,6 +2,7 @@
 using SS.Core.ComponentCallbacks;
 using SS.Core.ComponentInterfaces;
 using SS.Packets.Game;
+using SS.Utilities;
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -216,20 +217,41 @@ namespace SS.Core.Modules
             ref readonly C2S_WatchDamageHeader c2sHeader = ref MemoryMarshal.AsRef<C2S_WatchDamageHeader>(data);
             ReadOnlySpan<DamageData> c2sDamageSpan = MemoryMarshal.Cast<byte, DamageData>(data[C2S_WatchDamageHeader.Length..]);
 
+            ReportDamage(arena, player, pd, c2sHeader.Timestamp, c2sDamageSpan);
+        }
+
+        void IWatchDamage.FakeDamage(Player player, ServerTick timestamp, ReadOnlySpan<DamageData> damage)
+        {
+            if (player is null
+                || player.Type != ClientType.Fake
+                || player.Status != PlayerState.Playing
+                || player.Arena is not Arena arena
+                || damage.IsEmpty
+                || !player.TryGetExtraData(_pdKey, out PlayerData? pd))
+            {
+                return;
+            }
+
+            ReportDamage(arena, player, pd, timestamp, damage);
+        }
+
+        // Passes damage a player took on to whoever is watching it.
+        private void ReportDamage(Arena arena, Player player, PlayerData pd, ServerTick timestamp, ReadOnlySpan<DamageData> damage)
+        {
             if (pd.PlayersWatching.Count > 0)
             {
-                Span<byte> s2cPacket = stackalloc byte[S2C_WatchDamageHeader.Length + c2sDamageSpan.Length * DamageData.Length];
+                Span<byte> s2cPacket = stackalloc byte[S2C_WatchDamageHeader.Length + damage.Length * DamageData.Length];
                 ref S2C_WatchDamageHeader s2cHeader = ref MemoryMarshal.AsRef<S2C_WatchDamageHeader>(s2cPacket);
                 Span<DamageData> s2cDamageSpan = MemoryMarshal.Cast<byte, DamageData>(s2cPacket[S2C_WatchDamageHeader.Length..]);
-                s2cHeader = new(player.ArenaSlot, c2sHeader.Timestamp);
-                c2sDamageSpan.CopyTo(s2cDamageSpan);
+                s2cHeader = new(player.ArenaSlot, timestamp);
+                damage.CopyTo(s2cDamageSpan);
 
                 _network.SendToSet(pd.PlayersWatching, s2cPacket, NetSendFlags.Reliable | NetSendFlags.PriorityN1);
             }
 
             if (pd.CallbackWatchCount > 0)
             {
-                PlayerDamageCallback.Fire(arena, player, c2sHeader.Timestamp, c2sDamageSpan);
+                PlayerDamageCallback.Fire(arena, player, timestamp, damage);
             }
         }
 
@@ -255,7 +277,8 @@ namespace SS.Core.Modules
             }
             else if (target.TryGetPlayerTarget(out Player? targetPlayer))
             {
-                if ((targetPlayer.ClientFeatures & ClientFeatures.WatchDamage) == 0)
+                // A fake player has no client: what controls it reports for it (IWatchDamage.FakeDamage), if it can.
+                if (targetPlayer.Type != ClientType.Fake && (targetPlayer.ClientFeatures & ClientFeatures.WatchDamage) == 0)
                 {
                     _chat.SendMessage(player, $"Watchdamage requires {targetPlayer.Name} to use a client that supports it, such as Continuum.");
                     return;

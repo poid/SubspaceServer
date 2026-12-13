@@ -1,4 +1,7 @@
 ﻿using SS.Core.ComponentCallbacks;
+using SS.Packets.Game;
+using SS.Utilities;
+using System;
 
 namespace SS.Core.ComponentInterfaces
 {
@@ -54,5 +57,17 @@ namespace SS.Core.ComponentInterfaces
         /// <param name="callbackWatchCount">The # of callback watches on the player.</param>
         /// <returns></returns>
         bool TryGetWatchCount(Player player, out int playersWatching, out int callbackWatchCount);
+
+        /// <summary>
+        /// Reports damage that a fake player took, as a real player's client reports its own.
+        /// </summary>
+        /// <remarks>
+        /// A fake player has no client to do it, so whatever controls it has to, if it knows. Goes to whoever is watching the
+        /// player; does nothing if nobody is. Call it on the mainloop thread.
+        /// </remarks>
+        /// <param name="player">The fake player that was damaged.</param>
+        /// <param name="timestamp">When. Each item's <see cref="DamageData.TimestampOffset"/> is counted from this.</param>
+        /// <param name="damage">The damage, an item for each hit.</param>
+        void FakeDamage(Player player, ServerTick timestamp, ReadOnlySpan<DamageData> damage);
     }
 }

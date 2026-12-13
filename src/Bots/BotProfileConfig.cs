@@ -56,7 +56,11 @@ namespace SS.Bots
     ///   <item><term>TeamRange</term><description>Tiles: with no teammate this close, a combat bot rejoins one instead of chasing or retreating alone, unless that means flying past its enemy (0 = off).</description></item>
     ///   <item><term>OutnumberedBy</term><description>With TeamRange: also break off a fight when outnumbered by this many within engage range (0 = off).</description></item>
     ///   <item><term>TeammateBlastLimit</term><description>Hold a bomb whose blast would take at least this % of a teammate's energy (0 = off).</description></item>
-    ///   <item><term>SeesTrueEnergy</term><description>1 = a learned bot goes by its enemy's true energy, which no player can see, instead of an estimate (as ultra does).</description></item>
+    ///   <item><term>CoverRange</term><description>Tiles: turn on an enemy attacking a teammate this near who is below CoverEnergy, rather than on the nearest enemy (0 = off).</description></item>
+    ///   <item><term>CoverEnergy</term><description>With CoverRange: energy % below which a teammate under attack is helped (default 40).</description></item>
+    ///   <item><term>StaggerRetreat</term><description>% lower RetreatEnergy counts while at least half the teammates around are lower on energy and recharging, so the team does not all retreat at once (0 = off).</description></item>
+    ///   <item><term>SeesTrueEnergy</term><description>1 = goes by its enemy's true energy, which no player can see, instead of an estimate from the shots and hits seen (as ultra does).</description></item>
+    ///   <item><term>MultiFire</term><description>1 = a scripted bot always fires its guns with multifire, 0 = never (default: whichever gains more at its range).</description></item>
     /// </list>
     /// </remarks>
     internal static class BotProfileConfig
@@ -115,7 +119,11 @@ namespace SS.Bots
             if (Int(config, ch, section, "TeamRange") is int teamRange) p = p with { TeamRangeTiles = Math.Max(0, teamRange) };
             if (Int(config, ch, section, "OutnumberedBy") is int outnumberedBy) p = p with { OutnumberedBy = Math.Max(0, outnumberedBy) };
             if (Percent(config, ch, section, "TeammateBlastLimit") is float blastLimit) p = p with { TeammateBlastLimit = blastLimit };
+            if (Int(config, ch, section, "CoverRange") is int coverRange) p = p with { CoverRangeTiles = Math.Max(0, coverRange) };
+            if (Percent(config, ch, section, "CoverEnergy") is float coverEnergy) p = p with { CoverEnergyShare = Math.Clamp(coverEnergy, 0f, 1f) };
+            if (Percent(config, ch, section, "StaggerRetreat") is float stagger) p = p with { StaggerRetreatShare = Math.Clamp(stagger, 0f, 1f) };
             if (Int(config, ch, section, "SeesTrueEnergy") is int seesEnergy) p = p with { SeesTrueEnergy = seesEnergy != 0 };
+            if (Int(config, ch, section, "MultiFire") is int multiFire) p = p with { MultiFire = multiFire != 0 };
 
             profile = p;
             return true;

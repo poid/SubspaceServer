@@ -157,10 +157,23 @@ TeammateBlastLimit=10
 ;                                              league recordings, 4.5 for guns and 28 for prox bombs)
 ;   FireReserve=40                             no shot that leaves the bot under 40% energy, except a finishing bomb
 ;   FocusFire=25                               an enemy a teammate is attacking counts as 25% nearer (no gain offline)
+;   CoverRange=40 with CoverEnergy=60          turn on whoever attacks a teammate within 40 tiles who is under 60% energy (no gain
+;                                              offline)
+;   StaggerRetreat=50                          stay in down to half the RetreatEnergy while teammates recharge (no gain offline)
 ```
 
 None of these can be judged bot against bot (the offline harness's bots do not dodge like people): they follow what
 league players did, and need checking in live play.
+
+Whatever the profile, a scripted bot:
+
+- **goes by an estimate of its enemy's energy,** from the shots and hits seen since the enemy came into play
+  (`QS.Bots/Ai/FightWatch.cs`, one per arena). The sim's own figure for a real player is wrong, as it does not charge players
+  for their shots, and players cannot see an enemy's energy either. `SeesTrueEnergy = 1` (the `ultra` profile) gives it the true
+  figure. A teammate's true energy it always knows, as players do.
+- **chooses multifire for its guns** by what a spread costs in this arena and how much wider it reaches, rather than leaving it on.
+  Under the league settings that is nearly always single bullets, as league players fire. `MultiFire = 0` or `1` settles it.
+- **passes over enemies in safe zones** and fights the nearest one outside.
 
 ### Learned bots
 
@@ -179,9 +192,14 @@ or an arena starts, so `?killbots` and `?recyclearena` are enough to try a new o
   everything about the enemy as late as its reactions. The exception is the `ultra` profile (`SeesTrueEnergy`): it is
   told a player's energy as the player's own client reports it, and has next to no reaction delay. That is not a fair fight,
   and not meant to be. A network made before this existed (inputs version 1) takes no notice.
-- **It switches multifire for each shot,** on for a spread and off for a single bullet. The other bots always fire with it
-  on, since the sim switches it on at every spawn.
+- **It switches multifire for each shot,** on for a spread and off for a single bullet, as the scripted bots do by
+  their own reckoning.
 - With nobody within 64 tiles, and to leave a safe zone, a scripted `hard` bot flies it.
+- **It is taken round walls.** When a wall has stood between it and its enemy for a second and it is not behind on energy, the
+  path-follower flies it until it has a clear line. The network itself only drifts there: it sees which way is open, not
+  which way leads to the enemy.
+
+`?watchdamage` works on any bot, as on a player: the module reports the hits the sim gives it, as a client would.
 
 The `botduel` arena keeps one on freq 1, on the map it was trained on, for playing against.
 
