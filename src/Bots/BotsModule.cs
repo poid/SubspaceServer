@@ -77,6 +77,7 @@ namespace SS.Bots
         private readonly IPlayerData _playerData;
 
         private IPhysicsWorldProvider _worldProvider = null!;
+        private readonly LearnedModels _models;
         private ArenaDataKey<ArenaData> _adKey;
         private InterfaceRegistrationToken<IBotTurrets>? _iBotTurretsToken;
 
@@ -217,6 +218,7 @@ namespace SS.Bots
             _clientSettings = clientSettings ?? throw new ArgumentNullException(nameof(clientSettings));
             _configManager = configManager ?? throw new ArgumentNullException(nameof(configManager));
             _playerData = playerData ?? throw new ArgumentNullException(nameof(playerData));
+            _models = new LearnedModels(_logManager);
         }
 
         #region Module life-cycle
@@ -225,6 +227,7 @@ namespace SS.Bots
         {
             _worldProvider = new PhysicsWorldProvider(_mapData, _clientSettings, _logManager);
             _adKey = _arenaManager.AllocateArenaData<ArenaData>();
+            _models.Refresh();
 
             _seedSync = broker.GetInterface<ISecuritySeedSync>();
             if (_seedSync is not null)
@@ -277,6 +280,7 @@ namespace SS.Bots
             // The heartbeat runs on the ARENA's thread (IArenaTimer), not the mainloop, so it can touch the
             // arena's game state — including IBalls, which asserts it runs on the arena thread.
             ReadBotSettings(arena, ad);
+            _models.Refresh(); // so ?recyclearena is enough to try a new model
             ad.CountConfig = ReadBotCount(arena);
             ad.LastCountCheck = ServerTick.Now;
 
@@ -867,6 +871,11 @@ namespace SS.Bots
                         d = controlled.Control(in context);
                         ad.SplitControl += Stopwatch.GetTimestamp() - controlStart;
                     }
+
+                    // Multifire as the brain asks, before this tick's shot. A learned bot that does not say has it off, as in
+                    // training: the sim switches it on with the green, at every spawn. Other brains leave it as it is.
+                    if ((d.MultiFire ?? (bot.Brain is LearnedBrain ? false : null)) is bool spread && spread != simShip.MultiFireEnabled)
+                        world.EnqueueCommand(PhysicsAdapter.MultiFireCommand(bot.ShipSlot, cmdTick, spread));
 
                     // A fresh decision to kick replaces (or cancels) the one being lined up. Latched from the
                     // decision Think made, once, whatever the per-tick input says.
@@ -1727,6 +1736,12 @@ namespace SS.Bots
                 // Where the player's client says its ship is.
                 world.EnqueueCommand(PhysicsAdapter.ShipPositionCommand(slot, tick, in input.Packet));
 
+                // And what it says its energy is. The sim's own figure is no use: it does not charge a real player for its
+                // shots. Only the bots that are meant to know are told.
+                foreach (Bot bot in ad.Bots)
+                    if (bot.Brain is LearnedBrain { SeesEnergy: true } learned)
+                        learned.TellEnergy(new ID(externalId), input.Packet.Energy * 1000, tick);
+
                 // The toggles and bounty the packet reports, which the sim takes as given for another player's ship
                 // (its own simulation of them would drift: they change on the player's own client). Only when they
                 // change, to keep the command count down. Bit 7 (idle) is not one the sim reads.
@@ -2083,6 +2098,12 @@ namespace SS.Bots
                         if (ad.Diagnostics)
                             _logManager.LogM(LogLevel.Info, nameof(BotsModule),
                                 $"HIT victim={e.PrimaryId.Int} firer={e.SecondaryId.Int} wpn={(WeaponTypes)e.IntA} dmg1000={e.IntB}");
+                        // A learned bot watches every hit, as a player sees every explosion: that is how it judges its
+                        // enemy's energy, which it is never told.
+                        foreach (Bot watcher in ad.Bots)
+                            if (watcher.Brain is LearnedBrain learned)
+                                learned.Hurt(new ID(watcher.Player.Id), e.PrimaryId, e.IntB, e.Tick);
+
                         // DIAG (temporary): BOTCOMBAT hits — damage a bot's weapon did (a bomb counts once per ship
                         // its blast reaches).
                         if (FindBot(ad, e.SecondaryId.Int) is Bot hitter)
@@ -2511,31 +2532,39 @@ namespace SS.Bots
 
         // The bot profile the next token names (easy, medium, hard, or one of the arena's [BotProfile-<name>] sections),
         // taking the token; otherwise the arena's medium, leaving the token. A built-in profile carries the arena's
-        // changes to it.
-        private BotProfile TakeProfile(Arena arena, ref ReadOnlySpan<char> parms)
+        // changes to it. `otherwise` is the built-in profile to use instead of medium.
+        private BotProfile TakeProfile(Arena arena, ref ReadOnlySpan<char> parms, string otherwise = "medium")
         {
+            BotProfile builtIn = BotProfile.FromName(otherwise);
             ConfigHandle? ch = arena.Cfg;
             if (ch is null)
-                return BotProfile.Medium;
+                return builtIn;
             if (BotProfileConfig.TryGet(_configManager, ch, PeekToken(parms), out BotProfile named))
             {
                 parms = PopToken(parms);
                 return named;
             }
-            return BotProfileConfig.TryGet(_configManager, ch, "medium", out BotProfile medium) ? medium : BotProfile.Medium;
+            return BotProfileConfig.TryGet(_configManager, ch, otherwise, out BotProfile configured) ? configured : builtIn;
         }
+
+        // A brain for one learned bot. Seeded apart from every other, so that two bots on one network do not move alike.
+        private static LearnedBrain NewLearnedBrain(LearnedModels.Model model, BotProfile profile)
+            => new(model.Network, profile, Random.Shared.Next());
 
         [CommandHelp(
             Targets = CommandTarget.None,
-            Args = "[combat|ball [<profile>]] [<ship>] [<freq>] [<name>]",
+            Args = "[combat|ball [<profile>] | learned [<model>] [<profile>]] [<ship>] [<freq>] [<name>]",
             Description = """
                 Spawns a server-side bot at your position (the map centre if you are spectating).
                 combat: fights the other teams. ball: plays the ball game (gets, carries and scores the ball).
-                profile: easy, medium (the default) or hard, or one the arena's config defines in a
-                [BotProfile-<name>] section. ship: a ship's name or its first letters, at least three
-                (jav, levi); Warbird by default. freq: 0 to 9999, default 0; bots attack other freqs.
-                name: the rest of the line, default Bot.
-                Example: ?spawnbot combat hard jav 1 Hard Jav
+                learned: fights, flown by a trained network. model: a file in the zone's conf/bots, without its
+                extension; not needed if there is only one. It flies only the ship and settings it was trained with.
+                profile: easy, medium (the default), hard or ultra, or one the arena's config defines in a
+                [BotProfile-<name>] section. A learned bot takes its reactions and aim from it, and is hard by default;
+                an ultra one is also told its enemy's true energy.
+                ship: a ship's name or its first letters, at least three (jav, levi); Warbird by default.
+                freq: 0 to 9999, default 0; bots attack other freqs. name: the rest of the line, default Bot.
+                Examples: ?spawnbot combat hard jav 1 Hard Jav   ?spawnbot learned 1 Rival
                 Only works in arenas that attach SS.Bots.BotsModule. Use ?killbots to remove them.
                 """)]
         private void Command_spawnbot(ReadOnlySpan<char> commandName, ReadOnlySpan<char> parameters, Player player, ITarget target)
@@ -2562,6 +2591,7 @@ namespace SS.Bots
 
             IBotBrain brain = new OrbitBrain();
             string brainLabel = "orbit";
+            LearnedModels.Model? model = null; // for a learned bot: checked against the arena once its world is there
             ReadOnlySpan<char> token = PeekToken(parms);
             if (token.Equals("straight", StringComparison.OrdinalIgnoreCase))
             {
@@ -2582,6 +2612,25 @@ namespace SS.Bots
                 BotProfile profile = TakeProfile(arena, ref parms);
                 brain = new BallBrain(profile);
                 brainLabel = $"ball/{profile.Name}";
+            }
+            else if (token.Equals("learned", StringComparison.OrdinalIgnoreCase))
+            {
+                parms = PopToken(parms);
+                if (!PeekToken(parms).IsEmpty && _models.TryGet(PeekToken(parms), out LearnedModels.Model named))
+                {
+                    model = named;
+                    parms = PopToken(parms);
+                }
+                else if (_models.TryGet(default, out LearnedModels.Model only))
+                    model = only;
+                else
+                {
+                    _chat.SendMessage(player, $"Bots: say which model is to fly it. There are: {_models.Names} (conf/bots).");
+                    return;
+                }
+                BotProfile profile = TakeProfile(arena, ref parms, "hard");
+                brain = NewLearnedBrain(model, profile);
+                brainLabel = $"learned/{model.Name}/{profile.Name}";
             }
             else if (token.Equals("orbit", StringComparison.OrdinalIgnoreCase))
             {
@@ -2643,6 +2692,13 @@ namespace SS.Bots
                 }
 
                 ReplayController world = ad.World;
+                if (model is not null && LearnedModels.WhyNot(model, world, ship) is string whyNot)
+                {
+                    _chat.SendMessage(caller, $"Bots: not spawned: {whyNot}.");
+                    _fake.EndFaked(botPlayer);
+                    return;
+                }
+
                 int slot = world.GetOrAllocateShipSlot(new ID(botPlayer.Id));
                 if (slot <= 0)
                 {

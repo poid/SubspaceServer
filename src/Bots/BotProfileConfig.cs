@@ -7,12 +7,12 @@ using SS.Core.ComponentInterfaces; // IConfigManager
 namespace SS.Bots
 {
     /// <summary>
-    /// Bot profiles from an arena's configuration: the built-in easy / medium / hard, each with any settings the arena
+    /// Bot profiles from an arena's configuration: the built-in easy / medium / hard / ultra, each with any settings the arena
     /// changes, and profiles of the arena's own, named in a <c>[BotProfile-&lt;name&gt;]</c> section.
     /// </summary>
     /// <remarks>
     /// <para>A section <c>[BotProfile-medium]</c> changes the built-in medium profile; any other name needs a <c>Base</c>
-    /// key (easy, medium or hard: the profile it starts from), which is also what makes the name a profile. Every
+    /// key (easy, medium, hard or ultra: the profile it starts from), which is also what makes the name a profile. Every
     /// other key is optional: a key left out keeps the base profile's value, so a section lists only what it
     /// changes. Shares and multipliers are in percent.</para>
     /// <code>
@@ -56,6 +56,7 @@ namespace SS.Bots
     ///   <item><term>TeamRange</term><description>Tiles: with no teammate this close, a combat bot rejoins one instead of chasing or retreating alone, unless that means flying past its enemy (0 = off).</description></item>
     ///   <item><term>OutnumberedBy</term><description>With TeamRange: also break off a fight when outnumbered by this many within engage range (0 = off).</description></item>
     ///   <item><term>TeammateBlastLimit</term><description>Hold a bomb whose blast would take at least this % of a teammate's energy (0 = off).</description></item>
+    ///   <item><term>SeesTrueEnergy</term><description>1 = a learned bot goes by its enemy's true energy, which no player can see, instead of an estimate (as ultra does).</description></item>
     /// </list>
     /// </remarks>
     internal static class BotProfileConfig
@@ -114,6 +115,7 @@ namespace SS.Bots
             if (Int(config, ch, section, "TeamRange") is int teamRange) p = p with { TeamRangeTiles = Math.Max(0, teamRange) };
             if (Int(config, ch, section, "OutnumberedBy") is int outnumberedBy) p = p with { OutnumberedBy = Math.Max(0, outnumberedBy) };
             if (Percent(config, ch, section, "TeammateBlastLimit") is float blastLimit) p = p with { TeammateBlastLimit = blastLimit };
+            if (Int(config, ch, section, "SeesTrueEnergy") is int seesEnergy) p = p with { SeesTrueEnergy = seesEnergy != 0 };
 
             profile = p;
             return true;
@@ -124,6 +126,7 @@ namespace SS.Bots
             if (name.Equals("easy", StringComparison.OrdinalIgnoreCase)) return BotProfile.Easy;
             if (name.Equals("medium", StringComparison.OrdinalIgnoreCase)) return BotProfile.Medium;
             if (name.Equals("hard", StringComparison.OrdinalIgnoreCase)) return BotProfile.Hard;
+            if (name.Equals("ultra", StringComparison.OrdinalIgnoreCase)) return BotProfile.Ultra;
             return null;
         }
 

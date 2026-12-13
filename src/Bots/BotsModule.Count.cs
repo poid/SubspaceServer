@@ -47,6 +47,9 @@ namespace SS.Bots
             public required BotProfile[] Profiles;
             public required ShipType[] Ships;
             public required bool Ball;
+
+            /// <summary>The network that flies them, for learned bots; null for the others.</summary>
+            public required LearnedModels.Model? Model;
             public required bool MakeRoom;
             public required bool WhenEmpty;
 
@@ -59,7 +62,8 @@ namespace SS.Bots
         /// <param name="Freq">The freq it was made for (staff may have moved it since).</param>
         /// <param name="Index">Its place on that freq, from 0: decides its profile and ship.</param>
         /// <param name="Number">Its number in the arena, from 1: its name.</param>
-        private sealed record StandingBot(string Roster, short Freq, int Index, int Number, BotProfile Profile, ShipType Ship, bool Ball);
+        /// <param name="Model">The network that flies it, for a learned bot.</param>
+        private sealed record StandingBot(string Roster, short Freq, int Index, int Number, BotProfile Profile, ShipType Ship, bool Ball, LearnedModels.Model? Model);
 
         /// <summary>Standing bots on their way: asked for by the pump, made on the mainloop.</summary>
         private sealed record BotCountRequest(Arena Arena, List<StandingBot> Bots);
@@ -75,13 +79,19 @@ namespace SS.Bots
                 "freqs (0 to 9).")]
         [ConfigHelp("Bots", "Profiles", ConfigScope.Arena, Default = "medium",
             Description = "The profiles of the standing bots (Bots:Count), as a comma-separated list: easy, medium, hard, " +
-                "or the names of [BotProfile-<name>] sections. The bots of each freq take them in turn, so every freq " +
+                "ultra, or the names of [BotProfile-<name>] sections. The bots of each freq take them in turn, so every freq " +
                 "gets the same mix.")]
         [ConfigHelp("Bots", "Ships", ConfigScope.Arena, Default = "warbird",
             Description = "The ships of the standing bots (Bots:Count), as a comma-separated list of ship names (or their " +
                 "first three letters or more). The bots of each freq take them in turn.")]
         [ConfigHelp("Bots", "Brain", ConfigScope.Arena, Default = "combat",
-            Description = "What the standing bots (Bots:Count) do. combat: fight the other freqs. ball: play the ball game.")]
+            Description = "What the standing bots (Bots:Count) do. combat: fight the other freqs. ball: play the ball game. " +
+                "learned: fight the other freqs, flown by a trained network (Bots:Model).")]
+        [ConfigHelp("Bots", "Model", ConfigScope.Arena,
+            Description = "The trained network that flies the standing bots with Bots:Brain = learned: a file in conf/bots, " +
+                "without its .qsbot extension. Not needed if there is only one. Of the profile, learned bots use the reaction " +
+                "delay and the aim error. A network flies only the ship, and only under the ship and weapon settings, it was " +
+                "trained with; otherwise the bots are combat bots, and the log says why. Files are read when an arena starts.")]
         [ConfigHelp<bool>("Bots", "MakeRoom", ConfigScope.Arena, Default = true,
             Description = "Whether each real player in a ship takes the place of one standing bot (Bots:Count), one from " +
                 "the player's own freq if there is one. Players the bots cannot see (those in a match, where public " +
@@ -113,7 +123,7 @@ namespace SS.Bots
                 if (known)
                     profiles.Add(profile);
                 else
-                    WarnSetting(arena, "Profiles", item, $"easy, medium, hard or a [BotProfile-{item}] section");
+                    WarnSetting(arena, "Profiles", item, $"easy, medium, hard, ultra or a [BotProfile-{item}] section");
             }
             if (profiles.Count == 0)
                 profiles.Add(ProfileNamed(arena, null, out _)); // the arena's medium
@@ -130,12 +140,21 @@ namespace SS.Bots
                 ships.Add(ShipType.Warbird);
 
             bool ball = false;
+            LearnedModels.Model? model = null;
             string? brain = _configManager.GetStr(ch, "Bots", "Brain")?.Trim();
             if (!string.IsNullOrEmpty(brain))
             {
                 ball = brain.Equals("ball", StringComparison.OrdinalIgnoreCase);
-                if (!ball && !brain.Equals("combat", StringComparison.OrdinalIgnoreCase))
-                    WarnSetting(arena, "Brain", brain, "combat or ball");
+                if (brain.Equals("learned", StringComparison.OrdinalIgnoreCase))
+                {
+                    string name = _configManager.GetStr(ch, "Bots", "Model")?.Trim() ?? "";
+                    if (_models.TryGet(name, out LearnedModels.Model found))
+                        model = found;
+                    else
+                        WarnSetting(arena, "Model", name, $"a model in conf/bots (there are: {_models.Names})");
+                }
+                else if (!ball && !brain.Equals("combat", StringComparison.OrdinalIgnoreCase))
+                    WarnSetting(arena, "Brain", brain, "combat, ball or learned");
             }
 
             return new BotCountConfig
@@ -145,9 +164,10 @@ namespace SS.Bots
                 Profiles = [.. profiles],
                 Ships = [.. ships],
                 Ball = ball,
-                MakeRoom = _configManager.GetBool(ch, "Bots", "MakeRoom", true),
+                Model = model,
+                MakeRoom =_configManager.GetBool(ch, "Bots", "MakeRoom", true),
                 WhenEmpty = _configManager.GetBool(ch, "Bots", "WhenEmpty", false),
-                Roster = $"{string.Join(',', freqs)}|{string.Join(',', profiles.ConvertAll(p => p.Name))}|{string.Join(',', ships)}|{ball}",
+                Roster = $"{string.Join(',', freqs)}|{string.Join(',', profiles.ConvertAll(p => p.Name))}|{string.Join(',', ships)}|{ball}|{model?.Name} {model?.Written.Ticks}",
             };
         }
 
@@ -240,7 +260,7 @@ namespace SS.Bots
                         continue;
 
                     (wanted ??= []).Add(new StandingBot(config.Roster, freqs[f], place, place * freqs.Length + f + 1,
-                        config.Profiles[place % config.Profiles.Length], config.Ships[place % config.Ships.Length], config.Ball));
+                        config.Profiles[place % config.Profiles.Length], config.Ships[place % config.Ships.Length], config.Ball, config.Model));
                     have++;
                 }
             }
@@ -487,7 +507,18 @@ namespace SS.Bots
                 world.EnqueueCommand(PhysicsAdapter.ShipAddCommand(slot, tick, player.Id, standing.Ship, standing.Freq, in spawn));
                 world.EnqueueCommand(PhysicsAdapter.ShipWarpCommand(slot, tick, 0, 0));
 
-                IBotBrain brain = standing.Ball ? new BallBrain(standing.Profile) : new CombatBrain(standing.Profile);
+                IBotBrain brain;
+                if (standing.Ball)
+                    brain = new BallBrain(standing.Profile);
+                else if (standing.Model is LearnedModels.Model model && LearnedModels.WhyNot(model, world, standing.Ship) is not string whyNot)
+                    brain = NewLearnedBrain(model, standing.Profile);
+                else
+                {
+                    brain = new CombatBrain(standing.Profile);
+                    if (standing.Model is not null)
+                        _logManager.LogA(LogLevel.Warn, nameof(BotsModule), arena,
+                            $"Bot count: bot {standing.Number} is a combat bot, not a learned one: {LearnedModels.WhyNot(standing.Model, world, standing.Ship)}.");
+                }
                 ad.AddedShipIds.Add(player.Id);
                 ad.PlayerById[player.Id] = player;
                 ad.Bots.Add(new Bot
@@ -503,7 +534,11 @@ namespace SS.Bots
             }
 
             System.Threading.Volatile.Write(ref ad.RosterChanged, 1);
-            _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena, $"Bot count: added {added} ({CountStanding(ad)} now).");
+            int learned = 0;
+            foreach (Bot bot in ad.Bots)
+                if (bot.Standing is not null && bot.Brain is LearnedBrain)
+                    learned++;
+            _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena, $"Bot count: added {added} ({CountStanding(ad)} now, {learned} learned).");
         }
 
         [CommandHelp(

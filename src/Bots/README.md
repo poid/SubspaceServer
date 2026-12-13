@@ -105,7 +105,7 @@ the engine depending only on the protocol *structs*, not the full networking lib
    (e.g. `sysop`, alongside `cmd_makefake`). Without this, the commands are silently denied even
    though the module loaded. A public command `?foo` needs `cmd_foo`; a private/targeted one needs
    `privcmd_foo`.
-5. In-game: `?spawnbot [combat|ball [<profile>]] [<ship>] [<freq>] [<name>]` and `?killbots` (`?man spawnbot`
+5. In-game: `?spawnbot [combat|ball [<profile>] | learned [<model>] [<profile>]] [<ship>] [<freq>] [<name>]` and `?killbots` (`?man spawnbot`
    for the details). `<ship>` is a ship's name or its first three letters or more (`jav`, `levi`); the default is
    Warbird. In an arena without the module attached, `?spawnbot` refuses.
 
@@ -162,6 +162,29 @@ TeammateBlastLimit=10
 None of these can be judged bot against bot (the offline harness's bots do not dodge like people): they follow what
 league players did, and need checking in live play.
 
+### Learned bots
+
+`?spawnbot learned [<model>] [<profile>] [<ship>] [<freq>] [<name>]` makes a bot flown by a trained network
+(`QS.Bots/Brains/LearnedBrain.cs`). Networks are made by `Bots/QS.Bots.Learning` in the QS repository; put a run's
+`model.qsbot` into `conf/bots` under the name it is to go by (`duelist.qsbot` is the first, for one-on-one Warbird duels
+under the svs-league settings). With a single file there, the name can be left out. Files are read when the server
+or an arena starts, so `?killbots` and `?recyclearena` are enough to try a new one.
+
+- **It flies only what it was trained with.** The file says which ship and which ship and weapon settings that was. With
+  another ship, or in an arena that differs, `?spawnbot` refuses and names the differences; a standing bot
+  (`[Bots] Brain = learned`, `Model = <name>`) becomes a combat bot and the log says why.
+- **Of the profile it takes three things:** `ReactionTicks` (up to 25), `AimError` and `SeesTrueEnergy`. The default is
+  `hard`.
+- **It is not told the enemy's energy.** It works that out from the shots and hits it sees, as players do, and sees
+  everything about the enemy as late as its reactions. The exception is the `ultra` profile (`SeesTrueEnergy`): it is
+  told a player's energy as the player's own client reports it, and has next to no reaction delay. That is not a fair fight,
+  and not meant to be. A network made before this existed (inputs version 1) takes no notice.
+- **It switches multifire for each shot,** on for a spread and off for a single bullet. The other bots always fire with it
+  on, since the sim switches it on at every spawn.
+- With nobody within 64 tiles, and to leave a safe zone, a scripted `hard` bot flies it.
+
+The `botduel` arena keeps one on freq 1, on the map it was trained on, for playing against.
+
 ### Bots the arena keeps by itself
 
 With a count in its config, an arena keeps that many bots without anyone spawning them:
@@ -175,7 +198,7 @@ Freqs = 0,1
 ; the bots of each freq take these in turn, so every freq gets the same mix
 Profiles = medium,hard
 Ships = warbird,javelin
-; combat or ball
+; combat, ball, or learned with Model = <a file in conf/bots>
 Brain = combat
 ; 1 (the default): each real player in a ship takes the place of one bot, one on the player's own freq if there is one
 MakeRoom = 1

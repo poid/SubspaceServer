@@ -247,6 +247,19 @@ namespace SS.Bots
             };
         }
 
+        /// <summary>A bot switching its multifire on or off.</summary>
+        public static PhysicsCommand MultiFireCommand(int slot, uint tick, bool on)
+        {
+            return new PhysicsCommand
+            {
+                Tick = tick,
+                Kind = CommandKind.ShipToggle,
+                ShipSlot = slot,
+                ToggleMask = ToggleFlags.MultiFire,
+                Toggles = on ? ToggleFlags.MultiFire : ToggleFlags.None,
+            };
+        }
+
         /// <summary>The bounty a real player's position packet reports, taken as given (the sim ignores a negative one).</summary>
         public static PhysicsCommand ShipBountyRelayCommand(int slot, uint tick, short bounty)
         {
