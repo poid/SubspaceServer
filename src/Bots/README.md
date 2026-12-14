@@ -179,9 +179,10 @@ Whatever the profile, a scripted bot:
 
 `?spawnbot learned [<model>] [<profile>] [<ship>] [<freq>] [<name>]` makes a bot flown by a trained network
 (`QS.Bots/Brains/LearnedBrain.cs`). Networks are made by `Bots/QS.Bots.Learning` in the QS repository; put a run's
-`model.qsbot` into `conf/bots` under the name it is to go by (`duelist.qsbot` is the first, for one-on-one Warbird duels
-under the svs-league settings). With a single file there, the name can be left out. Files are read when the server
-or an arena starts, so `?killbots` and `?recyclearena` are enough to try a new one.
+`model.qsbot` into `conf/bots` under the name it is to go by. Two come with the zone, both for Warbirds under the
+svs-league settings: `duelist4.qsbot` for one on one and `team1.qsbot` for 2v2 to 4v4. With a single file there, the
+name can be left out. Files are read when the server or an arena starts, so `?killbots` and `?recyclearena` are enough
+to try a new one.
 
 - **It flies only what it was trained with.** The file says which ship and which ship and weapon settings that was. With
   another ship, or in an arena that differs, `?spawnbot` refuses and names the differences; a standing bot
@@ -201,7 +202,8 @@ or an arena starts, so `?killbots` and `?recyclearena` are enough to try a new o
 
 `?watchdamage` works on any bot, as on a player: the module reports the hits the sim gives it, as a client would.
 
-The `botduel` arena keeps one on freq 1, on the map it was trained on, for playing against.
+The `botduel` arena keeps one on freq 1, on the map it was trained on, for playing against. The `botteam` arena keeps
+4v4 going there between freqs 0 and 1; a player in a ship takes one bot's place.
 
 ### Learned ball players
 
