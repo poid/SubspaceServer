@@ -61,6 +61,9 @@ namespace SS.Bots
     ///   <item><term>StaggerRetreat</term><description>% lower RetreatEnergy counts while at least half the teammates around are lower on energy and recharging, so the team does not all retreat at once (0 = off).</description></item>
     ///   <item><term>SeesTrueEnergy</term><description>1 = goes by its enemy's true energy, which no player can see, instead of an estimate from the shots and hits seen (as ultra does).</description></item>
     ///   <item><term>MultiFire</term><description>1 = a scripted bot always fires its guns with multifire, 0 = never (default: whichever gains more at its range).</description></item>
+    ///   <item><term>ThrowBounces</term><description>The most bounces off walls a learned ball player foresees in a throw (easy 0, medium 1, hard 2, ultra any).</description></item>
+    ///   <item><term>ThrowPixelsOff</term><description>How many pixels off, at most, a learned ball player judges its throws, 0 to 30 (easy 8, medium 6, hard 4, ultra 0).</description></item>
+    ///   <item><term>ThrowTiles</term><description>From how far a learned ball player shoots at the goal, in tiles the ball flies (easy 30, medium 50, hard 75, ultra any). People hardly try more than 20.</description></item>
     /// </list>
     /// </remarks>
     internal static class BotProfileConfig
@@ -124,6 +127,9 @@ namespace SS.Bots
             if (Percent(config, ch, section, "StaggerRetreat") is float stagger) p = p with { StaggerRetreatShare = Math.Clamp(stagger, 0f, 1f) };
             if (Int(config, ch, section, "SeesTrueEnergy") is int seesEnergy) p = p with { SeesTrueEnergy = seesEnergy != 0 };
             if (Int(config, ch, section, "MultiFire") is int multiFire) p = p with { MultiFire = multiFire != 0 };
+            if (Int(config, ch, section, "ThrowBounces") is int throwBounces) p = p with { ThrowBounces = Math.Max(0, throwBounces) };
+            if (Int(config, ch, section, "ThrowPixelsOff") is int throwOff) p = p with { ThrowPixelsOff = Math.Clamp(throwOff, 0, 30) };
+            if (Int(config, ch, section, "ThrowTiles") is int throwTiles) p = p with { ThrowTiles = Math.Max(0, throwTiles) };
 
             profile = p;
             return true;

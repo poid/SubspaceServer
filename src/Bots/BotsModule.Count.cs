@@ -45,6 +45,8 @@ namespace SS.Bots
             public required int Count;
             public required short[] Freqs;
             public required BotProfile[] Profiles;
+
+            /// <summary>Empty for learned ball players that are not told: theirs goes by their team (BallShip).</summary>
             public required ShipType[] Ships;
             public required bool Ball;
 
@@ -83,15 +85,17 @@ namespace SS.Bots
                 "gets the same mix.")]
         [ConfigHelp("Bots", "Ships", ConfigScope.Arena, Default = "warbird",
             Description = "The ships of the standing bots (Bots:Count), as a comma-separated list of ship names (or their " +
-                "first three letters or more). The bots of each freq take them in turn.")]
+                "first three letters or more). The bots of each freq take them in turn. Not needed for a learned ball player, " +
+                "which takes the Warbird on even freqs and the Javelin on odd ones.")]
         [ConfigHelp("Bots", "Brain", ConfigScope.Arena, Default = "combat",
             Description = "What the standing bots (Bots:Count) do. combat: fight the other freqs. ball: play the ball game. " +
-                "learned: fight the other freqs, flown by a trained network (Bots:Model).")]
+                "learned: flown by a trained network (Bots:Model), which fights the other freqs or plays the ball game.")]
         [ConfigHelp("Bots", "Model", ConfigScope.Arena,
             Description = "The trained network that flies the standing bots with Bots:Brain = learned: a file in conf/bots, " +
                 "without its .qsbot extension. Not needed if there is only one. Of the profile, learned bots use the reaction " +
                 "delay and the aim error. A network flies only the ship, and only under the ship and weapon settings, it was " +
-                "trained with; otherwise the bots are combat bots, and the log says why. Files are read when an arena starts.")]
+                "trained with; otherwise the bots are scripted ones, and the log says why. Of the profile, learned ball players use " +
+                "the reaction delay, ThrowTiles, ThrowBounces and ThrowPixelsOff. Files are read when an arena starts.")]
         [ConfigHelp<bool>("Bots", "MakeRoom", ConfigScope.Arena, Default = true,
             Description = "Whether each real player in a ship takes the place of one standing bot (Bots:Count), one from " +
                 "the player's own freq if there is one. Players the bots cannot see (those in a match, where public " +
@@ -136,8 +140,6 @@ namespace SS.Bots
                 else
                     WarnSetting(arena, "Ships", item, "a ship");
             }
-            if (ships.Count == 0)
-                ships.Add(ShipType.Warbird);
 
             bool ball = false;
             LearnedModels.Model? model = null;
@@ -156,6 +158,8 @@ namespace SS.Bots
                 else if (!ball && !brain.Equals("combat", StringComparison.OrdinalIgnoreCase))
                     WarnSetting(arena, "Brain", brain, "combat, ball or learned");
             }
+            if (ships.Count == 0 && model is not { PlaysBall: true }) // a learned ball player's ship goes by its team
+                ships.Add(ShipType.Warbird);
 
             return new BotCountConfig
             {
@@ -260,7 +264,8 @@ namespace SS.Bots
                         continue;
 
                     (wanted ??= []).Add(new StandingBot(config.Roster, freqs[f], place, place * freqs.Length + f + 1,
-                        config.Profiles[place % config.Profiles.Length], config.Ships[place % config.Ships.Length], config.Ball, config.Model));
+                        config.Profiles[place % config.Profiles.Length],
+                        config.Ships.Length > 0 ? config.Ships[place % config.Ships.Length] : BallShip(freqs[f]), config.Ball, config.Model));
                     have++;
                 }
             }
@@ -510,15 +515,18 @@ namespace SS.Bots
                 IBotBrain brain;
                 if (standing.Ball)
                     brain = new BallBrain(standing.Profile);
-                else if (standing.Model is LearnedModels.Model model && LearnedModels.WhyNot(model, world, standing.Ship) is not string whyNot)
-                    brain = NewLearnedBrain(model, standing.Profile);
-                else
+                else if (standing.Model is LearnedModels.Model model)
                 {
-                    brain = new CombatBrain(standing.Profile);
-                    if (standing.Model is not null)
-                        _logManager.LogA(LogLevel.Warn, nameof(BotsModule), arena,
-                            $"Bot count: bot {standing.Number} is a combat bot, not a learned one: {LearnedModels.WhyNot(standing.Model, world, standing.Ship)}.");
+                    if (WhyNotLearned(ad, arena, model, standing.Ship) is string whyNot)
+                    {
+                        brain = model.PlaysBall ? new BallBrain(standing.Profile) : new CombatBrain(standing.Profile);
+                        _logManager.LogA(LogLevel.Warn, nameof(BotsModule), arena, $"Bot count: bot {standing.Number} is a scripted bot, not a learned one: {whyNot}.");
+                    }
+                    else
+                        brain = NewLearnedBrain(model, standing.Profile);
                 }
+                else
+                    brain = new CombatBrain(standing.Profile);
                 ad.AddedShipIds.Add(player.Id);
                 ad.PlayerById[player.Id] = player;
                 ad.Bots.Add(new Bot
@@ -536,7 +544,7 @@ namespace SS.Bots
             System.Threading.Volatile.Write(ref ad.RosterChanged, 1);
             int learned = 0;
             foreach (Bot bot in ad.Bots)
-                if (bot.Standing is not null && bot.Brain is LearnedBrain)
+                if (bot.Standing is not null && bot.Brain is LearnedBrain or LearnedBallBrain)
                     learned++;
             _logManager.LogA(LogLevel.Info, nameof(BotsModule), arena, $"Bot count: added {added} ({CountStanding(ad)} now, {learned} learned).");
         }

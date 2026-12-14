@@ -11,6 +11,7 @@ using QS.Physics.Legacy;              // ReplayController, PhysicsCommand, Comma
 using QS.Physics.Legacy.Structs;      // ShipState
 using QS.Bots;                        // IBotBrain, BotDecision, BotContext, BotSkills (now in QS.Bots)
 using QS.Bots.Ai;                     // BotProfile, BallView, Perception
+using QS.Bots.Ai.PowerBall;           // BallWatch
 using QS.Bots.Brains;                 // OrbitBrain, CombatBrain, BallBrain, StraightBrain
 using QS.Navigation;                  // INavigation, GridNavigation, NavAgent, NavStats, NavGeometry
 using SS.Core;
@@ -280,6 +281,7 @@ namespace SS.Bots
             // The heartbeat runs on the ARENA's thread (IArenaTimer), not the mainloop, so it can touch the
             // arena's game state — including IBalls, which asserts it runs on the arena thread.
             ReadBotSettings(arena, ad);
+            ad.CatchDelayTicks = ReadCatchDelay(arena);
             _models.Refresh(); // so ?recyclearena is enough to try a new model
             ad.CountConfig = ReadBotCount(arena);
             ad.LastCountCheck = ServerTick.Now;
@@ -578,6 +580,7 @@ namespace SS.Bots
                 _fake.EndFaked(bot.Player);
             }
 
+            StopBallGame(ad, arena);
             if (ad.CarryFlags is not null)
                 arena.ReleaseInterface(ref ad.CarryFlags);
             if (ad.Balls is not null)
@@ -811,6 +814,8 @@ namespace SS.Bots
             // Ball (Mode 3): the SERVER owns ownership; the sim only PREDICTS. Reconcile the sim to the
             // server's authoritative ball each pump (seeds it, and corrects last pump's misprediction).
             ReconcileBallToSim(ad, arena, world);
+            SyncBallGame(ad, arena, world);
+            KeepCarryTimes(ad, world);
 
             // PERF (temporary): where the pump's time goes — drain / think / sim ticks / everything else.
             long splitMark = Stopwatch.GetTimestamp();
@@ -836,6 +841,7 @@ namespace SS.Bots
             for (int sub = 0; sub < steps; sub++)
             {
                 uint cmdTick = world.CurrentTick + 1;
+                BallWatch? ballGame = SeeBallGame(ad, world);
                 foreach (Bot bot in ad.Bots)
                 {
                     // Dead or entering, read every tick rather than at the last Think, so a bot killed part way
@@ -869,6 +875,7 @@ namespace SS.Bots
                             Agent = bot.Nav,
                             Ball = bot.Ball, // as built at the last Think
                             Watch = ad.Watch,
+                            Game = ballGame,
                         };
                         long controlStart = Stopwatch.GetTimestamp();
                         d = controlled.Control(in context);
@@ -931,6 +938,13 @@ namespace SS.Bots
                             bot.ItemDecision = controlled.Decisions;
                         }
                     }
+                    // The keys that are no weapon's (throw, portal, warp, rocket): once for each decision, like items.
+                    if (controlled is not null && d.Key != ShipKey.None && bot.KeyDecision != controlled.Decisions)
+                    {
+                        bot.KeyDecision = controlled.Decisions;
+                        PressKey(world, bot, d.Key, cmdTick);
+                    }
+
                     if (bot.NewDecisionPending && sub == 0)
                     {
                         WeaponTypes oneShot = bot.Decision.Fire;
@@ -951,6 +965,8 @@ namespace SS.Bots
                 // A bot's shot has to be advertised with the ship as it was on the tick of the shot, which only
                 // this tick's snapshot still holds — so look at this tick's fires now, before the next tick.
                 CaptureBotFires(ad, world, eventsBefore);
+
+                AskForBall(ad, arena, world);
             }
             ad.TickDebt -= steps; // what is left (normally 0) is how far the sim still trails the wall clock
             ad.StepsSum += steps;
@@ -1237,6 +1253,7 @@ namespace SS.Bots
             bool haveBall = ad.Balls is not null
                 && ad.Balls.TryGetBallData(arena, 0, out serverBall)
                 && serverBall.State is BallState.OnMap or BallState.Carried;
+            BallWatch? ballGame = SeeBallGame(ad, world);
 
             foreach (Bot bot in ad.Bots)
             {
@@ -1275,6 +1292,7 @@ namespace SS.Bots
                     Agent = bot.Nav,
                     Ball = haveBall ? BuildBallView(bot, world, ad.SimBallSlot, in serverBall) : default,
                     Watch = ad.Watch,
+                    Game = ballGame,
                 };
                 bot.Ball = context.Ball; // reused by the per-tick Control calls until the next Think
                 bot.Decision = bot.Brain.Think(in context);
@@ -1629,8 +1647,12 @@ namespace SS.Bots
                 uint expireTick = (uint)(laidTick + brickTime + 1);
                 ad.ActiveBricks.Add((externalId, expireTick));
                 ad.Nav?.AddBrick(new TileCoord(brick.X1, brick.Y1), new TileCoord(brick.X2, brick.Y2), expireTick);
+                ad.BallBricks.Add((brick, expireTick));
                 fed++;
             }
+            if (fed > 0)
+                UpdateBallBricks(ad);
+            DropOldBallBricks(ad, simNow);
 
             if (fed > 0)
                 _logManager.LogA(LogLevel.Drivel, nameof(BotsModule), arena,
@@ -2067,16 +2089,8 @@ namespace SS.Bots
                         FindBot(ad, e.PrimaryId.Int)?.Nav.Invalidate();
                         break;
 
-                    case EventKind.BallPickedUp:
-                        // A bot came within reach of a catchable ball: its client would ask the server for it. The
-                        // sim does not hand the ball over itself; if the server grants it, its ball record names the
-                        // bot, and ReconcileBallToSim gives the sim that record. PrimaryId = ball, SecondaryId = the ship.
-                        if (ad.Balls is not null && e.PrimaryId.Int == SimBallExternalId
-                            && FindBot(ad, e.SecondaryId.Int) is Bot catcher)
-                        {
-                            ad.Balls.TryPickupBall(arena, 0, catcher.Player);
-                        }
-                        break;
+                    // (EventKind.BallPickedUp is deliberately not handled: the sim has only the nearest ship ask for a loose ball,
+                    // so the bots ask for themselves, in AskForBall.)
 
                     case EventKind.BallFired:
                         // A bot threw the ball (its kick, or its carry timer running out): tell the server, with the
@@ -2084,6 +2098,7 @@ namespace SS.Bots
                         if (ad.Balls is not null && e.PrimaryId.Int == SimBallExternalId
                             && FindBot(ad, e.SecondaryId.Int) is Bot thrower)
                         {
+                            thrower.CarryEndsTick = 0;
                             ServerTick simNow = ServerTick.Now - (uint)Math.Max(0, ad.TickDebt);
                             uint age = world.CurrentTick > e.Tick ? world.CurrentTick - e.Tick : 0u;
                             if (!ad.Balls.TryShootBall(arena, 0, thrower.Player, (short)e.IntA, (short)e.IntB,
@@ -2132,7 +2147,7 @@ namespace SS.Bots
                         // A learned bot watches every hit, as a player sees every explosion: that is how it judges its
                         // enemy's energy, which it is never told.
                         foreach (Bot watcher in ad.Bots)
-                            if (watcher.Brain is LearnedBrain learned)
+                            if (watcher.Brain is IWatchesHits learned)
                                 learned.Hurt(new ID(watcher.Player.Id), e.PrimaryId, e.IntB, e.Tick);
 
                         // DIAG (temporary): BOTCOMBAT hits — damage a bot's weapon did (a bomb counts once per ship
@@ -2603,8 +2618,16 @@ namespace SS.Bots
         }
 
         // A brain for one learned bot. Seeded apart from every other, so that two bots on one network do not move alike.
-        private static LearnedBrain NewLearnedBrain(LearnedModels.Model model, BotProfile profile)
-            => new(model.Network, profile, Random.Shared.Next());
+        private static ITickControlledBrain NewLearnedBrain(LearnedModels.Model model, BotProfile profile)
+            => model.PlaysBall ? new LearnedBallBrain(model.Network, profile, Random.Shared.Next()) : new LearnedBrain(model.Network, profile, Random.Shared.Next());
+
+        // Why a learned bot cannot play here, or null if it can: LearnedModels.WhyNot, and for one that plays ball, that there is a ball game
+        // to play, which this then keeps for it.
+        private string? WhyNotLearned(ArenaData ad, Arena arena, LearnedModels.Model model, ShipType ship)
+            => LearnedModels.WhyNot(model, ad.World!, ship) ?? (model.PlaysBall ? UseBallGame(ad, arena) : null);
+
+        // The ship of a learned ball player that is not told: those the two teams of a ball arena fly.
+        private static ShipType BallShip(short freq) => (freq & 1) == 0 ? ShipType.Warbird : ShipType.Javelin;
 
         [CommandHelp(
             Targets = CommandTarget.None,
@@ -2612,8 +2635,9 @@ namespace SS.Bots
             Description = """
                 Spawns a server-side bot at your position (the map centre if you are spectating).
                 combat: fights the other teams. ball: plays the ball game (gets, carries and scores the ball).
-                learned: fights, flown by a trained network. model: a file in the zone's conf/bots, without its
-                extension; not needed if there is only one. It flies only the ship and settings it was trained with.
+                learned: flown by a trained network, which fights or plays the ball game. model: a file in the zone's
+                conf/bots, without its extension; not needed if there is only one. It flies only the ships and settings
+                it was trained with; a ball player takes the Warbird on even freqs and the Javelin on odd ones.
                 profile: easy, medium (the default), hard or ultra, or one the arena's config defines in a
                 [BotProfile-<name>] section. A learned bot takes its reactions and aim from it, and is hard by default;
                 an ultra one is also told its enemy's true energy.
@@ -2694,7 +2718,8 @@ namespace SS.Bots
 
             // Optional ship as the next token (a ship's name, or its first three letters or more); otherwise Warbird.
             ShipType ship = ShipType.Warbird;
-            if (TryParseShip(PeekToken(parms), out ShipType parsedShip))
+            bool shipGiven = TryParseShip(PeekToken(parms), out ShipType parsedShip);
+            if (shipGiven)
             {
                 ship = parsedShip;
                 parms = PopToken(parms);
@@ -2707,6 +2732,8 @@ namespace SS.Bots
                 freq = parsedFreq;
                 parms = PopToken(parms);
             }
+            if (model is { PlaysBall: true } && !shipGiven)
+                ship = BallShip(freq);
 
             string name = parms.Trim().ToString();
             if (name.Length == 0)
@@ -2747,7 +2774,7 @@ namespace SS.Bots
                 }
 
                 ReplayController world = ad.World;
-                if (model is not null && LearnedModels.WhyNot(model, world, ship) is string whyNot)
+                if (model is not null && WhyNotLearned(ad, arena, model, ship) is string whyNot)
                 {
                     _chat.SendMessage(caller, $"Bots: not spawned: {whyNot}.");
                     _fake.EndFaked(botPlayer);
@@ -3622,6 +3649,16 @@ namespace SS.Bots
             // per decision. Starts at a value no brain reports before its first decision.
             public uint ItemDecision = uint.MaxValue;
 
+            /// <summary>Likewise for a key that is no weapon's (BotDecision.Key).</summary>
+            public uint KeyDecision = uint.MaxValue;
+
+            // The bot's request for the ball (AskForBall): the ball record it was made for, when, and whether it is still on its way; and when the
+            // bot has to let go of a ball it got.
+            public BallRecord AskedRecord;
+            public uint AskedTick;
+            public bool CatchWaiting;
+            public uint CarryEndsTick; // 0 = not known: it holds none, or was given it some other way
+
             // The ship and freq the sim was last given for this bot (at spawn, or by DrainShipChanges), so a server
             // ship/freq change it already has is not applied twice.
             public ShipType SimShip;
@@ -3847,6 +3884,15 @@ namespace SS.Bots
             /// <summary>The sim ball slot once seeded from the server ball, else -1.</summary>
             public int SimBallSlot = -1;
 
+            /// <summary>The ball game as learned ball players see it; null until the arena has one of them (UseBallGame).</summary>
+            public BallGame? BallGame;
+
+            /// <summary>The bricks standing, and the sim tick each goes: for the ways round them.</summary>
+            public readonly List<(BrickData Brick, uint ExpireTick)> BallBricks = new();
+
+            /// <summary>How long a bot's request for the ball takes (<c>Bots:CatchDelay</c>), in ticks.</summary>
+            public uint CatchDelayTicks;
+
             public readonly List<Bot> Bots = new();
 
             /// <summary>External IDs (player.Id) whose ship has been added to the sim.</summary>
@@ -3986,6 +4032,9 @@ namespace SS.Bots
                 LastBallRecord = default;
                 WarnedShipsFull = false;
                 ActiveBricks.Clear();
+                BallBricks.Clear();
+                BallGame = null; // stopped in DetachModule
+                CatchDelayTicks = 0;
                 WarnedBricksFull = false;
                 Attached = false;
                 ConfigTurretsQueued = false;

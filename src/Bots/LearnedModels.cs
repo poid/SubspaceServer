@@ -4,6 +4,7 @@ using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using QS.Bots.Ai.Learned;          // PolicyNetwork, ModelRules
+using QS.Bots.Brains;              // LearnedBallBrain
 using QS.Physics.Legacy;           // ReplayController
 using SS.Core;
 using SS.Core.ComponentInterfaces; // ILogManager
@@ -28,7 +29,11 @@ namespace SS.Bots
         /// <summary>A network as read from its file.</summary>
         /// <param name="Name">The file's name, without its extension.</param>
         /// <param name="Written">When the file was last written: another time is another network.</param>
-        public sealed record Model(string Name, DateTime Written, PolicyNetwork Network);
+        public sealed record Model(string Name, DateTime Written, PolicyNetwork Network)
+        {
+            /// <summary>Whether it plays the ball game, rather than only fights.</summary>
+            public bool PlaysBall { get; } = LearnedBallBrain.PlaysBall(Network);
+        }
 
         private volatile ImmutableDictionary<string, Model> _models = ImmutableDictionary.Create<string, Model>(StringComparer.OrdinalIgnoreCase);
 
@@ -90,7 +95,10 @@ namespace SS.Bots
         {
             if (model.Network.Rules is not ModelRules trained)
                 return $"'{model.Name}' does not say what it was trained with";
-            if ((int)ship != trained.Ship)
+            // Ball players are trained in the ships of both teams, which differ in little more than their guns.
+            if (model.PlaysBall && ship is not (ShipType.Warbird or ShipType.Javelin))
+                return $"'{model.Name}' flies only the {ShipType.Warbird} and the {ShipType.Javelin}";
+            if (!model.PlaysBall && (int)ship != trained.Ship)
                 return $"'{model.Name}' flies only the {(ShipType)trained.Ship}";
 
             IReadOnlyList<string> differences = trained.Differences(ModelRules.Of(in world.Canonical.GameSettings, trained.Ship));
