@@ -513,20 +513,32 @@ namespace SS.Bots
                 world.EnqueueCommand(PhysicsAdapter.ShipWarpCommand(slot, tick, 0, 0));
 
                 IBotBrain brain;
+                BotLabel label;
+                string profileName = standing.Profile.Name;
                 if (standing.Ball)
+                {
                     brain = new BallBrain(standing.Profile);
+                    label = new("ball", null, profileName, "count");
+                }
                 else if (standing.Model is LearnedModels.Model model)
                 {
                     if (WhyNotLearned(ad, arena, model, standing.Ship) is string whyNot)
                     {
                         brain = model.PlaysBall ? new BallBrain(standing.Profile) : new CombatBrain(standing.Profile);
+                        label = new(model.PlaysBall ? "ball" : "combat", null, profileName, "count", whyNot);
                         _logManager.LogA(LogLevel.Warn, nameof(BotsModule), arena, $"Bot count: bot {standing.Number} is a scripted bot, not a learned one: {whyNot}.");
                     }
                     else
+                    {
                         brain = NewLearnedBrain(model, standing.Profile);
+                        label = new(model.PlaysBall ? "learned ball" : "learned", model.Name, profileName, "count");
+                    }
                 }
                 else
+                {
                     brain = new CombatBrain(standing.Profile);
+                    label = new("combat", null, profileName, "count");
+                }
                 ad.AddedShipIds.Add(player.Id);
                 ad.PlayerById[player.Id] = player;
                 ad.Bots.Add(new Bot
@@ -534,6 +546,7 @@ namespace SS.Bots
                     Player = player,
                     ShipSlot = slot,
                     Brain = brain,
+                    Label = label,
                     SimShip = standing.Ship,
                     SimFreq = standing.Freq,
                     Standing = standing,

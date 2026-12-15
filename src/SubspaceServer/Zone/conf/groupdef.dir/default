@@ -94,6 +94,9 @@ cmd_speedstats
 cmd_best
 privcmd_best
 
+; Bots: ?listbots shows the arena's bots
+cmd_listbots
+
 ; Matchmaking (General)
 cmd_statbox
 

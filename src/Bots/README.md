@@ -104,10 +104,14 @@ the engine depending only on the protocol *structs*, not the full networking lib
    add `cmd_spawnbot`, `cmd_spawnturret`, `cmd_botcount` and `cmd_killbots` to the appropriate group file in `conf/groupdef.dir/`
    (e.g. `sysop`, alongside `cmd_makefake`). Without this, the commands are silently denied even
    though the module loaded. A public command `?foo` needs `cmd_foo`; a private/targeted one needs
-   `privcmd_foo`.
+   `privcmd_foo`. `cmd_listbots` is for everyone: the zone's `default` group has it.
 5. In-game: `?spawnbot [combat|ball [<profile>] | learned [<model>] [<profile>]] [<ship>] [<freq>] [<name>]` and `?killbots` (`?man spawnbot`
    for the details). `<ship>` is a ship's name or its first three letters or more (`jav`, `levi`); the default is
    Warbird. In an arena without the module attached, `?spawnbot` refuses.
+6. `?listbots [all]` (or `?spawnbot list [all]`, for those who may spawn bots) lists the arena's bots: how many of each
+   kind, network and profile, then one line each with its freq, ship, kind, network, profile and where it came from (the
+   arena's count, `?spawnbot`, `?spawnturret`, a turret placement, a load test). A standing bot meant to be learned that
+   could not be says why. Past 30 bots only the counts are shown, unless `all` is given.
 
 ### Bot profiles
 

@@ -242,6 +242,7 @@ namespace SS.Bots
             _commandManager.AddCommand("spawnturret", Command_spawnturret);
             _commandManager.AddCommand("killbots", Command_killbots);
             _commandManager.AddCommand("botcount", Command_botcount);
+            _commandManager.AddCommand("listbots", Command_listbots);
             _commandManager.AddCommand("loadtest", Command_loadtest);
 
             _iBotTurretsToken = broker.RegisterInterface<IBotTurrets>(this);
@@ -257,6 +258,7 @@ namespace SS.Bots
             _commandManager.RemoveCommand("spawnturret", Command_spawnturret);
             _commandManager.RemoveCommand("killbots", Command_killbots);
             _commandManager.RemoveCommand("botcount", Command_botcount);
+            _commandManager.RemoveCommand("listbots", Command_listbots);
             _commandManager.RemoveCommand("loadtest", Command_loadtest);
 
             SecuritySeedChangedCallback.Unregister(broker, Callback_SecuritySeedChanged);
@@ -2631,9 +2633,10 @@ namespace SS.Bots
 
         [CommandHelp(
             Targets = CommandTarget.None,
-            Args = "[combat|ball [<profile>] | learned [<model>] [<profile>]] [<ship>] [<freq>] [<name>]",
+            Args = "[combat|ball [<profile>] | learned [<model>] [<profile>]] [<ship>] [<freq>] [<name>] | list [all]",
             Description = """
                 Spawns a server-side bot at your position (the map centre if you are spectating).
+                list: lists the arena's bots instead, as ?listbots does.
                 combat: fights the other teams. ball: plays the ball game (gets, carries and scores the ball).
                 learned: flown by a trained network, which fights or plays the ball game. model: a file in the zone's
                 conf/bots, without its extension; not needed if there is only one. It flies only the ships and settings
@@ -2648,6 +2651,13 @@ namespace SS.Bots
                 """)]
         private void Command_spawnbot(ReadOnlySpan<char> commandName, ReadOnlySpan<char> parameters, Player player, ITarget target)
         {
+            // ?spawnbot list [all]: the same as ?listbots.
+            if (PeekToken(parameters.Trim()).Equals("list", StringComparison.OrdinalIgnoreCase))
+            {
+                ListBots(player, PopToken(parameters.Trim()));
+                return;
+            }
+
             Arena? arena = player.Arena;
             if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
                 return;
@@ -2670,12 +2680,14 @@ namespace SS.Bots
 
             IBotBrain brain = new OrbitBrain();
             string brainLabel = "orbit";
+            BotLabel label = new("orbit", null, null, "?spawnbot");
             LearnedModels.Model? model = null; // for a learned bot: checked against the arena once its world is there
             ReadOnlySpan<char> token = PeekToken(parms);
             if (token.Equals("straight", StringComparison.OrdinalIgnoreCase))
             {
                 brain = new StraightBrain();
                 brainLabel = "straight";
+                label = label with { Kind = "straight" };
                 parms = PopToken(parms);
             }
             else if (token.Equals("combat", StringComparison.OrdinalIgnoreCase))
@@ -2684,6 +2696,7 @@ namespace SS.Bots
                 BotProfile profile = TakeProfile(arena, ref parms);
                 brain = new CombatBrain(profile);
                 brainLabel = $"combat/{profile.Name}";
+                label = label with { Kind = "combat", Profile = profile.Name };
             }
             else if (token.Equals("ball", StringComparison.OrdinalIgnoreCase))
             {
@@ -2691,6 +2704,7 @@ namespace SS.Bots
                 BotProfile profile = TakeProfile(arena, ref parms);
                 brain = new BallBrain(profile);
                 brainLabel = $"ball/{profile.Name}";
+                label = label with { Kind = "ball", Profile = profile.Name };
             }
             else if (token.Equals("learned", StringComparison.OrdinalIgnoreCase))
             {
@@ -2710,6 +2724,7 @@ namespace SS.Bots
                 BotProfile profile = TakeProfile(arena, ref parms, "hard");
                 brain = NewLearnedBrain(model, profile);
                 brainLabel = $"learned/{model.Name}/{profile.Name}";
+                label = label with { Kind = model.PlaysBall ? "learned ball" : "learned", Model = model.Name, Profile = profile.Name };
             }
             else if (token.Equals("orbit", StringComparison.OrdinalIgnoreCase))
             {
@@ -2794,7 +2809,7 @@ namespace SS.Bots
 
                 ad.AddedShipIds.Add(botPlayer.Id);
                 ad.PlayerById[botPlayer.Id] = botPlayer;
-                ad.Bots.Add(new Bot { Player = botPlayer, ShipSlot = slot, Brain = brain, SimShip = ship, SimFreq = freq });
+                ad.Bots.Add(new Bot { Player = botPlayer, ShipSlot = slot, Brain = brain, Label = label, SimShip = ship, SimFreq = freq });
                 Volatile.Write(ref ad.RosterChanged, 1);
 
                 _chat.SendMessage(caller, $"Bots: spawned '{name}' ({brainLabel}, {ship}, freq {freq}).");
@@ -2972,7 +2987,16 @@ namespace SS.Bots
 
                 ad.AddedShipIds.Add(botPlayer.Id);
                 ad.PlayerById[botPlayer.Id] = botPlayer;
-                ad.Bots.Add(new Bot { Player = botPlayer, ShipSlot = slot, Brain = brain, SimShip = o.Ship, SimFreq = o.Freq, Turret = state });
+                ad.Bots.Add(new Bot
+                {
+                    Player = botPlayer,
+                    ShipSlot = slot,
+                    Brain = brain,
+                    Label = new("turret", null, profile.Name, caller is not null ? "?spawnturret" : "placement"),
+                    SimShip = o.Ship,
+                    SimFreq = o.Freq,
+                    Turret = state,
+                });
                 Volatile.Write(ref ad.RosterChanged, 1);
 
                 ReportTurret(arena, caller, $"spawned turret '{name}' ({description}).", LogLevel.Info);
@@ -3503,6 +3527,7 @@ namespace SS.Bots
             ReadOnlySpan<char> medium = "medium";
             BotProfile profile = TakeProfile(arena, ref medium); // the arena's medium
             List<(Player player, short freq, IBotBrain brain)> pending = new(count);
+            BotLabel label = combat ? new("combat", null, profile.Name, "load test") : new("orbit", null, null, "load test");
             for (int i = 0; i < count; i++)
             {
                 // Combat bots are split across two freqs so that they have someone to fight. Orbiting
@@ -3564,7 +3589,7 @@ namespace SS.Bots
 
                     ad.AddedShipIds.Add(botPlayer.Id);
                     ad.PlayerById[botPlayer.Id] = botPlayer;
-                    ad.Bots.Add(new Bot { Player = botPlayer, ShipSlot = slot, Brain = brain, SimShip = ship, SimFreq = freq });
+                    ad.Bots.Add(new Bot { Player = botPlayer, ShipSlot = slot, Brain = brain, Label = label, SimShip = ship, SimFreq = freq });
 
                     spawned++;
                 }
@@ -3632,11 +3657,19 @@ namespace SS.Bots
 
         #region Per-arena / per-bot data
 
+        /// <summary>
+        /// What a bot is, for ?listbots: its kind (combat, ball, learned, learned ball, turret, orbit, straight), the network that flies
+        /// it (learned bots), its profile, where it came from (count, ?spawnbot, ?spawnturret, placement, load test), and why it is
+        /// not what its arena asked for, if so (a standing bot meant to be learned that could not be).
+        /// </summary>
+        private sealed record BotLabel(string Kind, string? Model, string? Profile, string Origin, string? Note = null);
+
         private sealed class Bot
         {
             public required Player Player;
             public required int ShipSlot;
             public required IBotBrain Brain;
+            public required BotLabel Label;
             public readonly NavAgent Nav = new(); // per-bot path follower
             public BotDecision Decision; // current intent (held between Think updates, executed each sim-pump)
             public BallView Ball;        // the ball situation built at the last Think, for per-tick Control
