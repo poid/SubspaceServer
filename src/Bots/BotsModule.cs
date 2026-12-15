@@ -579,6 +579,7 @@ namespace SS.Bots
             {
                 if (bot.Turret is not null)
                     _turrets.TryRemove(bot.Player, out _);
+                LetGo(ad, bot.Player);
                 _fake.EndFaked(bot.Player);
             }
 
@@ -3357,7 +3358,46 @@ namespace SS.Bots
                 _turrets.TryRemove(bot.Player, out _);
 
             if (endFake)
+            {
+                LetGo(ad, bot.Player);
                 _fake.EndFaked(bot.Player);
+            }
+        }
+
+        /// <summary>
+        /// Drops the balls and flags a bot carries, before its fake player ends. The ball and flag modules let go of what a player
+        /// carries when the player leaves the arena, but ending a fake player does not tell them it left: a ball would stay carried by
+        /// a player that is gone, out of everyone's reach until the arena restarts.
+        /// </summary>
+        private void LetGo(ArenaData ad, Player player)
+        {
+            if (player.Arena is not Arena arena)
+                return;
+
+            if (ad.Balls is not null && ad.Balls.TryGetBallSettings(arena, out BallSettings settings))
+            {
+                for (int ballId = 0; ballId < settings.BallCount; ballId++)
+                {
+                    if (!ad.Balls.TryGetBallData(arena, ballId, out BallData ball) || ball.State != BallState.Carried || ball.Carrier != player)
+                        continue;
+
+                    // As for a player who leaves: the ball lies still where the carrier was, and belongs to nobody.
+                    ServerTick now = ServerTick.Now;
+                    BallData loose = new()
+                    {
+                        State = BallState.OnMap,
+                        X = player.Position.X,
+                        Y = player.Position.Y,
+                        Carrier = null,
+                        Time = now,
+                        LastUpdate = now,
+                    };
+                    if (ad.Balls.TryPlaceBall(arena, (byte)ballId, ref loose))
+                        BallShootCallback.Fire(arena, arena, player, (byte)ballId); // the carry is over, for stats and the like
+                }
+            }
+
+            ad.CarryFlags?.TryDropFlags(player);
         }
 
         [CommandHelp(
