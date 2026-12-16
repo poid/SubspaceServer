@@ -244,6 +244,11 @@ namespace SS.Bots
         public static PhysicsCommand MultiFireCommand(int slot, uint tick, bool on)
             => QS.Bots.BotKeys.MultiFire(slot, tick, on);
 
+        /// <summary>A bot switching its antiwarp on or off. Its next position packet carries the bit (ShipState.ReportToggles), which
+        /// is what stops a player's client from warping near it.</summary>
+        public static PhysicsCommand AntiWarpCommand(int slot, uint tick, bool on)
+            => QS.Bots.BotKeys.AntiWarp(slot, tick, on);
+
         /// <summary>The bounty a real player's position packet reports, taken as given (the sim ignores a negative one).</summary>
         public static PhysicsCommand ShipBountyRelayCommand(int slot, uint tick, short bounty)
         {

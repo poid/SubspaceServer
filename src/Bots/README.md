@@ -120,7 +120,7 @@ the engine depending only on the protocol *structs*, not the full networking lib
 
 Every key goes to the sim through `QS.Bots.BotKeys`, the same for the server, the trainer and the QS client. A brain asks
 for a key in its `BotDecision`: `Fire` (bullets and bombs every tick it asks; repel, burst, thor, decoy once per decision),
-`LayMine` (the bomb key laying a mine, once per decision), `MultiFire`, and `Key` (portal, warp, rocket, brick, or the
+`LayMine` (the bomb key laying a mine, once per decision), `MultiFire`, `AntiWarp`, and `Key` (portal, warp, rocket, brick, or the
 ball throw, once per decision). A bot's brick is laid by the server, as a player's is: the arena's brick mode works out
 where from the bot's position and facing, and the brick goes to everyone and back into the sim.
 
@@ -207,6 +207,10 @@ The rules sit on top of whatever the bot is doing (`QS.Bots/Ai/ItemUse.cs`) and 
 - **Mine** behind itself when chased, at 60% energy or more, and only where a mine costs a fifth of a full tank or less.
 - **Brick** across a passage it is chased through, narrow enough for one brick to close (`Lateral` brick mode, the default).
   The server lays it as it lays a player's (`IBrickHandler`, `IBrickManager`).
+- **Antiwarp** on while an enemy is within its reach (`[Misc] AntiWarpPixels`, plus 8 tiles), off otherwise to save the
+  energy (`UseAntiWarp`). The bot's position packets carry the bit, so a player near it cannot warp or portal away, as
+  with any player's antiwarp. Learned bots with a profile do this too; ball games are left alone. And a bot no longer
+  presses warp while an enemy's antiwarp would stop it.
 
 `GreenRange` (hard and ultra 15 tiles) sends a scripted bot for a green near when it has nothing to fight. The sim picks it up
 as Continuum does; the server is told with `IGame.FakeGreen`, which tells the other players and fires `GreenCallback`. Every

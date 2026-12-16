@@ -896,6 +896,10 @@ namespace SS.Bots
                     if ((d.MultiFire ?? (bot.Brain is LearnedBrain ? false : null)) is bool spread && spread != simShip.MultiFireEnabled)
                         world.EnqueueCommand(PhysicsAdapter.MultiFireCommand(bot.ShipSlot, cmdTick, spread));
 
+                    // Antiwarp as the brain asks (BotProfile.UseAntiWarp); a brain that does not say leaves it as it is.
+                    if (d.AntiWarp is bool antiWarp && antiWarp != simShip.AntiWarpEnabled)
+                        world.EnqueueCommand(PhysicsAdapter.AntiWarpCommand(bot.ShipSlot, cmdTick, antiWarp));
+
                     // A fresh decision to kick replaces (or cancels) the one being lined up. Latched from the
                     // decision Think made, once, whatever the per-tick input says.
                     if (bot.NewDecisionPending && sub == 0)

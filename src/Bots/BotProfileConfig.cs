@@ -75,6 +75,7 @@ namespace SS.Bots
     ///   <item><term>UsePortals</term><description>1 = lays portals: a safe point at full energy with no enemy near, and when chased, to come back to behind the chaser.</description></item>
     ///   <item><term>UseWarps</term><description>1 = warps to its portal away from fire that would kill it or behind its chaser, and without one, at full energy, when stuck.</description></item>
     ///   <item><term>UseBricks</term><description>1 = bricks a passage behind itself when chased through it.</description></item>
+    ///   <item><term>UseAntiWarp</term><description>1 = switches antiwarp on while an enemy is in its reach, so it cannot warp or portal away; off otherwise. Learned bots too; not in ball games.</description></item>
     ///   <item><term>GreenRange</term><description>Tiles within which a scripted bot goes for a green when it has nothing to fight (hard and ultra 15, easy and medium 0 = never).</description></item>
     ///   <item><term>FollowsDecoys</term><description>1 = an enemy's decoy can fool the bot (all built-in profiles but ultra).</description></item>
     ///   <item><term>DecoyFooled</term><description>% chance that a decoy fools it, decided per decoy (default 50). A fooled bot goes after the decoy until the enemy fires and the decoy does not, or one of its shots passes through it.</description></item>
@@ -150,6 +151,7 @@ namespace SS.Bots
                 {
                     UseBursts = items != 0, UseThors = items != 0, UseMines = items != 0, UseDecoys = items != 0,
                     UseRockets = items != 0, UsePortals = items != 0, UseWarps = items != 0, UseBricks = items != 0,
+                    UseAntiWarp = items != 0,
                 };
             if (Int(config, ch, section, "UseBursts") is int bursts) p = p with { UseBursts = bursts != 0 };
             if (Percent(config, ch, section, "BurstEnergy") is float burstEnergy) p = p with { BurstEnergyShare = Math.Clamp(burstEnergy, 0f, 1f) };
@@ -161,6 +163,7 @@ namespace SS.Bots
             if (Int(config, ch, section, "UsePortals") is int portals) p = p with { UsePortals = portals != 0 };
             if (Int(config, ch, section, "UseWarps") is int warps) p = p with { UseWarps = warps != 0 };
             if (Int(config, ch, section, "UseBricks") is int bricks) p = p with { UseBricks = bricks != 0 };
+            if (Int(config, ch, section, "UseAntiWarp") is int antiWarp) p = p with { UseAntiWarp = antiWarp != 0 };
             if (Int(config, ch, section, "GreenRange") is int greenRange) p = p with { GreenRangeTiles = Math.Max(0, greenRange) };
             if (Int(config, ch, section, "FollowsDecoys") is int followsDecoys) p = p with { FollowsDecoys = followsDecoys != 0 };
             if (Percent(config, ch, section, "DecoyFooled") is float fooled) p = p with { DecoyFooledChance = Math.Clamp(fooled, 0f, 1f) };
