@@ -221,7 +221,7 @@ the file says which kind it is.
   trained with.
 - **Of the profile it takes four things:** `ReactionTicks`, `ThrowTiles` (from how far it shoots: the tiles the ball flies), `ThrowBounces` (how many
   bounces it foresees in a throw) and `ThrowPixelsOff` (how far off its judgement is). The last three make it easier or harder: easy 30, 0 and 8,
-  medium 50, 1 and 6, hard 75, 2 and 4, ultra never misses. `[BotProfile-<name>]` sets others; no new network is needed for it.
+  medium 35, 1 and 6, hard 40, 2 and 4, ultra never misses. `[BotProfile-<name>]` sets others; no new network is needed for it.
 - **Its requests for the ball take time,** as a player's do: `Bots:CatchDelay` (60 ms). With 0 it would win every scramble by having no ping.
 - It throws, lays portals, warps and uses rockets as players do, and goes round the other team's bricks. (The ball flies through bricks.)
 - The ways round the court are worked out in the background when the first of them comes: a second or so and 180 MB for a court of 250 × 130

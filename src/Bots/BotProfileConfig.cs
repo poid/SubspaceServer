@@ -63,7 +63,7 @@ namespace SS.Bots
     ///   <item><term>MultiFire</term><description>1 = a scripted bot always fires its guns with multifire, 0 = never (default: whichever gains more at its range).</description></item>
     ///   <item><term>ThrowBounces</term><description>The most bounces off walls a learned ball player foresees in a throw (easy 0, medium 1, hard 2, ultra any).</description></item>
     ///   <item><term>ThrowPixelsOff</term><description>How many pixels off, at most, a learned ball player judges its throws, 0 to 30 (easy 8, medium 6, hard 4, ultra 0).</description></item>
-    ///   <item><term>ThrowTiles</term><description>From how far a learned ball player shoots at the goal, in tiles the ball flies (easy 30, medium 50, hard 75, ultra any). People hardly try more than 20.</description></item>
+    ///   <item><term>ThrowTiles</term><description>From how far a learned ball player shoots at the goal, in tiles the ball flies (easy 30, medium 35, hard 40, ultra any). People score from 11 to 21 mostly.</description></item>
     /// </list>
     /// </remarks>
     internal static class BotProfileConfig
