@@ -234,20 +234,9 @@ namespace SS.Bots
         /// <summary>Presses a key that is no weapon's for a bot (<see cref="BotDecision.Key"/>).</summary>
         private static void PressKey(ReplayController world, Bot bot, ShipKey key, uint tick)
         {
-            // With the ball every one of these keys throws it, and without it there is nothing to throw.
-            if ((key == ShipKey.Throw) != world.Canonical.Ships[bot.ShipSlot].IsCarryingBall)
-                return;
-            world.EnqueueCommand(new PhysicsCommand
-            {
-                Tick = tick,
-                Kind = key switch
-                {
-                    ShipKey.Throw or ShipKey.Portal => CommandKind.PortalPlace,
-                    ShipKey.Warp => CommandKind.PortalWarp,
-                    _ => CommandKind.RocketUse,
-                },
-                ShipSlot = bot.ShipSlot,
-            });
+            // With the ball the portal, warp and rocket keys throw it, and without it there is nothing to throw.
+            if (BotKeys.TryPress(bot.ShipSlot, tick, key, world.Canonical.Ships[bot.ShipSlot].IsCarryingBall, out PhysicsCommand command))
+                world.EnqueueCommand(command);
         }
     }
 }

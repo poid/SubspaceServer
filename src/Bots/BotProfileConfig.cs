@@ -64,6 +64,20 @@ namespace SS.Bots
     ///   <item><term>ThrowBounces</term><description>The most bounces off walls a learned ball player foresees in a throw (easy 0, medium 1, hard 2, ultra any).</description></item>
     ///   <item><term>ThrowPixelsOff</term><description>How many pixels off, at most, a learned ball player judges its throws, 0 to 30 (easy 8, medium 6, hard 4, ultra 0).</description></item>
     ///   <item><term>ThrowTiles</term><description>From how far a learned ball player shoots at the goal, in tiles the ball flies (easy 30, medium 35, hard 40, ultra any). People score from 11 to 21 mostly.</description></item>
+    ///   <item><term>UseItems</term><description>1 = a scripted bot uses all its items, 0 = none (hard and ultra 1, easy and medium 0). The keys below change one item each.</description></item>
+    ///   <item><term>UseBursts</term><description>1 = fires a burst near walls, when its pellets would hit the enemy after their first bounce for enough damage.</description></item>
+    ///   <item><term>BurstEnergy</term><description>% of the enemy's energy a burst must be expected to take, when it would not kill (default 50).</description></item>
+    ///   <item><term>UseThors</term><description>1 = fires a thor when a wall stops its guns, or when it cannot afford a shot but the thor would kill.</description></item>
+    ///   <item><term>UseMines</term><description>1 = lays a mine behind itself when an enemy follows close, at 60% energy or more.</description></item>
+    ///   <item><term>UseDecoys</term><description>1 = lays a decoy when an enemy near aims at it or has fire on its way, while low or chased.</description></item>
+    ///   <item><term>UseRockets</term><description>1 = rockets to reach a far fight, and away from a chaser when low.</description></item>
+    ///   <item><term>RocketStream</term><description>1 = with UseRockets, also rockets into an enemy ahead to put a stream of bullets on it (default 0: it lost fights against bots).</description></item>
+    ///   <item><term>UsePortals</term><description>1 = lays portals: a safe point at full energy with no enemy near, and when chased, to come back to behind the chaser.</description></item>
+    ///   <item><term>UseWarps</term><description>1 = warps to its portal away from fire that would kill it or behind its chaser, and without one, at full energy, when stuck.</description></item>
+    ///   <item><term>UseBricks</term><description>1 = bricks a passage behind itself when chased through it.</description></item>
+    ///   <item><term>GreenRange</term><description>Tiles within which a scripted bot goes for a green when it has nothing to fight (hard and ultra 15, easy and medium 0 = never).</description></item>
+    ///   <item><term>FollowsDecoys</term><description>1 = an enemy's decoy can fool the bot (all built-in profiles but ultra).</description></item>
+    ///   <item><term>DecoyFooled</term><description>% chance that a decoy fools it, decided per decoy (default 50). A fooled bot goes after the decoy until the enemy fires and the decoy does not, or one of its shots passes through it.</description></item>
     /// </list>
     /// </remarks>
     internal static class BotProfileConfig
@@ -130,6 +144,26 @@ namespace SS.Bots
             if (Int(config, ch, section, "ThrowBounces") is int throwBounces) p = p with { ThrowBounces = Math.Max(0, throwBounces) };
             if (Int(config, ch, section, "ThrowPixelsOff") is int throwOff) p = p with { ThrowPixelsOff = Math.Clamp(throwOff, 0, 30) };
             if (Int(config, ch, section, "ThrowTiles") is int throwTiles) p = p with { ThrowTiles = Math.Max(0, throwTiles) };
+            // UseItems sets every item at once; a key for one item, read after it, changes that one.
+            if (Int(config, ch, section, "UseItems") is int items)
+                p = p with
+                {
+                    UseBursts = items != 0, UseThors = items != 0, UseMines = items != 0, UseDecoys = items != 0,
+                    UseRockets = items != 0, UsePortals = items != 0, UseWarps = items != 0, UseBricks = items != 0,
+                };
+            if (Int(config, ch, section, "UseBursts") is int bursts) p = p with { UseBursts = bursts != 0 };
+            if (Percent(config, ch, section, "BurstEnergy") is float burstEnergy) p = p with { BurstEnergyShare = Math.Clamp(burstEnergy, 0f, 1f) };
+            if (Int(config, ch, section, "UseThors") is int thors) p = p with { UseThors = thors != 0 };
+            if (Int(config, ch, section, "UseMines") is int mines) p = p with { UseMines = mines != 0 };
+            if (Int(config, ch, section, "UseDecoys") is int decoys) p = p with { UseDecoys = decoys != 0 };
+            if (Int(config, ch, section, "UseRockets") is int rockets) p = p with { UseRockets = rockets != 0 };
+            if (Int(config, ch, section, "RocketStream") is int stream) p = p with { RocketStream = stream != 0 };
+            if (Int(config, ch, section, "UsePortals") is int portals) p = p with { UsePortals = portals != 0 };
+            if (Int(config, ch, section, "UseWarps") is int warps) p = p with { UseWarps = warps != 0 };
+            if (Int(config, ch, section, "UseBricks") is int bricks) p = p with { UseBricks = bricks != 0 };
+            if (Int(config, ch, section, "GreenRange") is int greenRange) p = p with { GreenRangeTiles = Math.Max(0, greenRange) };
+            if (Int(config, ch, section, "FollowsDecoys") is int followsDecoys) p = p with { FollowsDecoys = followsDecoys != 0 };
+            if (Percent(config, ch, section, "DecoyFooled") is float fooled) p = p with { DecoyFooledChance = Math.Clamp(fooled, 0f, 1f) };
 
             profile = p;
             return true;

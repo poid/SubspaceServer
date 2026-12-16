@@ -67,6 +67,8 @@ cmd_spawnbot
 cmd_spawnturret
 cmd_killbots
 cmd_botcount
+cmd_botkey
+privcmd_botkey
 cmd_loadtest
 privcmd_loadtest
 

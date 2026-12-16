@@ -101,7 +101,7 @@ the engine depending only on the protocol *structs*, not the full networking lib
    ```
 3. Attach per arena — in the arena's conf, add `Bots` to `Modules:AttachModules`.
 4. Grant the command capabilities — the commands are capability-gated like every server command, so
-   add `cmd_spawnbot`, `cmd_spawnturret`, `cmd_botcount` and `cmd_killbots` to the appropriate group file in `conf/groupdef.dir/`
+   add `cmd_spawnbot`, `cmd_spawnturret`, `cmd_botcount`, `cmd_botkey` (and `privcmd_botkey`) and `cmd_killbots` to the appropriate group file in `conf/groupdef.dir/`
    (e.g. `sysop`, alongside `cmd_makefake`). Without this, the commands are silently denied even
    though the module loaded. A public command `?foo` needs `cmd_foo`; a private/targeted one needs
    `privcmd_foo`. `cmd_listbots` is for everyone: the zone's `default` group has it.
@@ -112,6 +112,17 @@ the engine depending only on the protocol *structs*, not the full networking lib
    kind, network and profile, then one line each with its freq, ship, kind, network, profile and where it came from (the
    arena's count, `?spawnbot`, `?spawnturret`, a turret placement, a load test). A standing bot meant to be learned that
    could not be says why. Past 30 bots only the counts are shown, unless `all` is given.
+7. `?botkey <bot name> <key>` (or `:<bot>:?botkey <key>`) has a bot press one key once — `bullet`, `spread` (one shot
+   with multifire on), `bomb`, `mine`, `thor`, `burst`, `decoy`, `repel`, `rocket`, `portal`, `warp` (to its portal, or
+   without one at full energy somewhere at random) or `brick` — and says what came of it: the weapon that went out, the
+   portal laid, where the warp took it, the brick asked for, or why nothing happened (none left, energy, weapons not
+   ready, a safe zone). It is for checking that every key works; the brains choose their own keys.
+
+Every key goes to the sim through `QS.Bots.BotKeys`, the same for the server, the trainer and the QS client. A brain asks
+for a key in its `BotDecision`: `Fire` (bullets and bombs every tick it asks; repel, burst, thor, decoy once per decision),
+`LayMine` (the bomb key laying a mine, once per decision), `MultiFire`, and `Key` (portal, warp, rocket, brick, or the
+ball throw, once per decision). A bot's brick is laid by the server, as a player's is: the arena's brick mode works out
+where from the bot's position and facing, and the brick goes to everyone and back into the sim.
 
 ### Bot profiles
 
@@ -178,6 +189,39 @@ Whatever the profile, a scripted bot:
 - **chooses multifire for its guns** by what a spread costs in this arena and how much wider it reaches, rather than leaving it on.
   Under the league settings that is nearly always single bullets, as league players fire. `MultiFire = 0` or `1` settles it.
 - **passes over enemies in safe zones** and fights the nearest one outside.
+
+#### Items, greens and decoys
+
+`hard` and `ultra` use their items (`UseItems = 1`; `easy` and `medium` do not), each with its own key to turn it off or on.
+The rules sit on top of whatever the bot is doing (`QS.Bots/Ai/ItemUse.cs`) and press at most one item per decision:
+
+- **Burst** near walls only: each pellet is followed off the walls, and it is fired when those that would hit the enemy
+  after their first bounce (a burst does nothing before) kill it or take `BurstEnergy`% (50) of its energy.
+- **Thor** when a wall stops the guns (it turns to aim through the wall), or when it cannot afford a shot but the thor would kill.
+- **Portal** at full energy with no enemy near (a safe point), or when chased, to come back to behind the chaser; **warp**
+  to it away from fire that would kill it with no repel left, or once it lies behind the chaser. Without a portal, at full
+  energy, it warps only when stuck.
+- **Rocket** to a fight far off, or away from a chaser when low. `RocketStream = 1` also rockets into an enemy ahead to put
+  a stream of bullets on it (off: it lost fights to bots).
+- **Decoy** when an enemy near aims at it or has fire on its way, while it is low or chased.
+- **Mine** behind itself when chased, at 60% energy or more, and only where a mine costs a fifth of a full tank or less.
+- **Brick** across a passage it is chased through, narrow enough for one brick to close (`Lateral` brick mode, the default).
+  The server lays it as it lays a player's (`IBrickHandler`, `IBrickManager`).
+
+`GreenRange` (hard and ultra 15 tiles) sends a scripted bot for a green near when it has nothing to fight. The sim picks it up
+as Continuum does; the server is told with `IGame.FakeGreen`, which tells the other players and fires `GreenCallback`. Every
+pickup the server announces, a bot's or a player's, goes back into the sim as S2C 0x08 does to a client: the green goes, and
+the picker's teammates share the prize.
+
+`FollowsDecoys` (all built-in profiles but `ultra`): each new decoy of the enemy it is after fools a bot with
+`DecoyFooled`% chance (50). A fooled bot aims at the decoy until the enemy fires and the decoy does not, or one of its own
+shots passes through it.
+
+Against `hard` without items, in the trainer (league map, league settings plus 3 of each item, 3 lives): one on one, 671
+wins to 483 over 1,200 fights (kills per death 1.13); 4v4, 213 to 170 over 400. Burst, thor and portal with warp each won on
+their own; rockets into the enemy, mines while low or dear, and warping away when far from the fight lost, and were cut back
+as above. With the league settings alone (no items, mines too dear) it plays exactly as before. The `BOTCOMBAT` line counts
+each item used and greens taken.
 
 ### Learned bots
 

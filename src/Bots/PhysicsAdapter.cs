@@ -187,16 +187,9 @@ namespace SS.Bots
         /// give. If the shot goes out, the sim reports it with <c>EventKind.FireCommitted</c>.
         /// </summary>
         /// <param name="weapon">The weapon key; <see cref="WeaponTypes.Repel"/> is the repel key.</param>
-        public static PhysicsCommand WeaponFireCommand(int slot, uint tick, WeaponTypes weapon)
-        {
-            return new PhysicsCommand
-            {
-                Tick = tick,
-                Kind = CommandKind.WeaponFire,
-                ShipSlot = slot,
-                WeaponType = weapon,
-            };
-        }
+        /// <param name="mine">With a bomb: lay it as a mine.</param>
+        public static PhysicsCommand WeaponFireCommand(int slot, uint tick, WeaponTypes weapon, bool mine = false)
+            => QS.Bots.BotKeys.Fire(slot, tick, weapon, mine);
 
         /// <summary>
         /// The server's verdict that a ship changed frequency (and, with <paramref name="toSpectator"/>, went to
@@ -249,16 +242,7 @@ namespace SS.Bots
 
         /// <summary>A bot switching its multifire on or off.</summary>
         public static PhysicsCommand MultiFireCommand(int slot, uint tick, bool on)
-        {
-            return new PhysicsCommand
-            {
-                Tick = tick,
-                Kind = CommandKind.ShipToggle,
-                ShipSlot = slot,
-                ToggleMask = ToggleFlags.MultiFire,
-                Toggles = on ? ToggleFlags.MultiFire : ToggleFlags.None,
-            };
-        }
+            => QS.Bots.BotKeys.MultiFire(slot, tick, on);
 
         /// <summary>The bounty a real player's position packet reports, taken as given (the sim ignores a negative one).</summary>
         public static PhysicsCommand ShipBountyRelayCommand(int slot, uint tick, short bounty)

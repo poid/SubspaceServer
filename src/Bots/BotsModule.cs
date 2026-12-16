@@ -243,6 +243,7 @@ namespace SS.Bots
             _commandManager.AddCommand("killbots", Command_killbots);
             _commandManager.AddCommand("botcount", Command_botcount);
             _commandManager.AddCommand("listbots", Command_listbots);
+            _commandManager.AddCommand("botkey", Command_botkey);
             _commandManager.AddCommand("loadtest", Command_loadtest);
 
             _iBotTurretsToken = broker.RegisterInterface<IBotTurrets>(this);
@@ -259,6 +260,7 @@ namespace SS.Bots
             _commandManager.RemoveCommand("killbots", Command_killbots);
             _commandManager.RemoveCommand("botcount", Command_botcount);
             _commandManager.RemoveCommand("listbots", Command_listbots);
+            _commandManager.RemoveCommand("botkey", Command_botkey);
             _commandManager.RemoveCommand("loadtest", Command_loadtest);
 
             SecuritySeedChangedCallback.Unregister(broker, Callback_SecuritySeedChanged);
@@ -292,6 +294,7 @@ namespace SS.Bots
             PlayerPositionPacketCallback.Register(arena, Callback_PlayerPosition);
             WarpToCallback.Register(arena, Callback_WarpTo);
             BricksPlacedCallback.Register(arena, Callback_BricksPlaced);
+            GreenCallback.Register(arena, Callback_Green);
             FlagGainCallback.Register(arena, Callback_FlagGain);
             FlagLostCallback.Register(arena, Callback_FlagLost);
             KillCallback.Register(arena, Callback_Kill);
@@ -568,6 +571,7 @@ namespace SS.Bots
             PlayerPositionPacketCallback.Unregister(arena, Callback_PlayerPosition);
             WarpToCallback.Unregister(arena, Callback_WarpTo);
             BricksPlacedCallback.Unregister(arena, Callback_BricksPlaced);
+            GreenCallback.Unregister(arena, Callback_Green);
             FlagGainCallback.Unregister(arena, Callback_FlagGain);
             FlagLostCallback.Unregister(arena, Callback_FlagLost);
             KillCallback.Unregister(arena, Callback_Kill);
@@ -811,6 +815,7 @@ namespace SS.Bots
             DrainDepartures(ad, world, now);
             DrainKillVerdicts(ad, world, now);
             DrainBrickInputs(ad, arena, world, now);
+            DrainGreenInputs(ad, world, now);
             DrainFlagChanges(ad, world);
             SyncArenaPlayerCount(ad, arena, world);
 
@@ -931,13 +936,14 @@ namespace SS.Bots
                     //    a Think window (danger arriving) can still repel. An item pressed every tick would empty the
                     //    inventory in a second (a repel's reason to fire stays true until the fire has moved off).
                     //  - Every key of a Think-only brain: ONCE per decision, on the first pump tick after a new Think.
+                    //  - A mine counts as an item: a decision held for several ticks lays one.
                     if (controlled is not null && d.Fire != WeaponTypes.None)
                     {
-                        if (IsGunOrBomb(d.Fire))
+                        if (IsGunOrBomb(d.Fire) && !d.LayMine)
                             world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, d.Fire));
                         else if (bot.ItemDecision != controlled.Decisions)
                         {
-                            world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, d.Fire));
+                            world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, d.Fire, d.LayMine));
                             bot.ItemDecision = controlled.Decisions;
                         }
                     }
@@ -946,15 +952,22 @@ namespace SS.Bots
                     {
                         bot.KeyDecision = controlled.Decisions;
                         PressKey(world, bot, d.Key, cmdTick);
+                        if (d.Key == ShipKey.Rocket) ad.Combat.RocketKeys++; // DIAG (temporary): BOTCOMBAT
+                        else if (d.Key == ShipKey.Warp) ad.Combat.WarpKeys++;
                     }
 
                     if (bot.NewDecisionPending && sub == 0)
                     {
                         WeaponTypes oneShot = bot.Decision.Fire;
                         if (controlled is null && oneShot != WeaponTypes.None)
-                            world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, oneShot));
+                            world.EnqueueCommand(PhysicsAdapter.WeaponFireCommand(bot.ShipSlot, cmdTick, oneShot, bot.Decision.LayMine));
                         bot.NewDecisionPending = false;
                     }
+
+                    // A key ?botkey asked for, after the bot's own: the sim runs one key a tick (a mine beats a bomb beats a
+                    // repel beats a gun beats the rest), so on a tick the bot fires too, the higher key wins and the report says.
+                    if (bot.TestKey is { Tick: 0 })
+                        PressTestKey(world, bot, cmdTick);
                 }
 
                 int eventsBefore = ad.EventCollector?.Events.Count ?? 0;
@@ -968,6 +981,7 @@ namespace SS.Bots
                 // A bot's shot has to be advertised with the ship as it was on the tick of the shot, which only
                 // this tick's snapshot still holds — so look at this tick's fires now, before the next tick.
                 CaptureBotFires(ad, world, eventsBefore);
+                ReportTestKeys(ad, world, eventsBefore);
 
                 AskForBall(ad, arena, world);
             }
@@ -1383,7 +1397,9 @@ namespace SS.Bots
                 $"BOTCOMBAT window={CombatReportTicks / 100}s bots={ad.Bots.Count} " +
                 $"bullets={c.BulletShots} hit={c.BulletHits} ({bulletRate}) bombs={c.BombShots} hit={c.BombHits} ({bombRate}) other={c.OtherShots} " +
                 $"kills={c.Kills} deaths={c.Deaths} per bot-min: kills={c.Kills / minutes / bots:0.00} deaths={c.Deaths / minutes / bots:0.00} " +
-                $"energy/kill={energyPerKill} odds gun/bomb={factors}");
+                $"energy/kill={energyPerKill} odds gun/bomb={factors} " +
+                $"items thor={c.Thors} burst={c.Bursts} decoy={c.Decoys} mine={c.Mines} repel={c.Repels} rocket={c.RocketKeys} " +
+                $"portal={c.Portals} warp={c.WarpKeys} brick={c.Bricks} greens={c.Greens}");
             ad.Combat = default;
         }
 
@@ -1433,6 +1449,14 @@ namespace SS.Bots
                     ad.Combat.BombShots++;
                 else
                     ad.Combat.OtherShots++;
+                switch (firedType)
+                {
+                    case WeaponTypes.Thor: ad.Combat.Thors++; break;
+                    case WeaponTypes.Burst: ad.Combat.Bursts++; break;
+                    case WeaponTypes.Decoy: ad.Combat.Decoys++; break;
+                    case WeaponTypes.Repel: ad.Combat.Repels++; break;
+                    case WeaponTypes.Bomb or WeaponTypes.ProximityBomb when (e.IntA & 0x8000) != 0: ad.Combat.Mines++; break;
+                }
                 ad.Combat.EnergySpent1000 += world.Canonical.GetFireEnergyCost1000(shooter.ShipSlot, firedType);
 
                 // The brain's record of its shots, which it weighs its gun and bomb keys by (it ignores other types).
@@ -2090,6 +2114,29 @@ namespace SS.Bots
                         // longer is — drop it, so the next Think plans from where it is. (Its next position packet
                         // carries the flash bit, from the sim's FlashTick — see SendBot.)
                         FindBot(ad, e.PrimaryId.Int)?.Nav.Invalidate();
+                        break;
+
+                    case EventKind.PrizePickedUp:
+                        // A bot took a green: its client would tell the server (a player's own client does).
+                        if (FindBot(ad, e.SecondaryId.Int) is Bot picker)
+                        {
+                            ReportBotGreen(picker, in e);
+                            ad.Combat.Greens++; // DIAG (temporary): BOTCOMBAT
+                        }
+                        break;
+
+                    case EventKind.BrickDropRequested:
+                        // A bot's brick key went through: the server lays the brick, as for a player's request.
+                        if (FindBot(ad, e.PrimaryId.Int) is Bot bricklayer)
+                        {
+                            LayBotBrick(arena, bricklayer, e.IntA, e.IntB);
+                            ad.Combat.Bricks++; // DIAG (temporary): BOTCOMBAT
+                        }
+                        break;
+
+                    case EventKind.PortalPlaced:
+                        if (FindBot(ad, e.PrimaryId.Int) is not null)
+                            ad.Combat.Portals++; // DIAG (temporary): BOTCOMBAT
                         break;
 
                     // (EventKind.BallPickedUp is deliberately not handled: the sim has only the nearest ship ask for a loose ball,
@@ -3725,6 +3772,9 @@ namespace SS.Bots
             /// <summary>Likewise for a key that is no weapon's (BotDecision.Key).</summary>
             public uint KeyDecision = uint.MaxValue;
 
+            /// <summary>A key ?botkey asked this bot to press, until what came of it has been reported.</summary>
+            public PendingTestKey? TestKey;
+
             // The bot's request for the ball (AskForBall): the ball record it was made for, when, and whether it is still on its way; and when the
             // bot has to let go of a ball it got.
             public BallRecord AskedRecord;
@@ -3831,6 +3881,9 @@ namespace SS.Bots
         {
             public int BulletShots, BombShots, OtherShots;
             public int BulletHits, BombHits;
+            // Items: those that went out (thor, burst, decoy, mine, repel), portals laid, bricks asked for, greens taken, and the
+            // rocket and warp keys pressed (the sim reports no event of its own for those).
+            public int Thors, Bursts, Decoys, Mines, Repels, Portals, Bricks, Greens, RocketKeys, WarpKeys;
             public int Kills, Deaths;
             public long EnergySpent1000;
         }
@@ -3844,6 +3897,9 @@ namespace SS.Bots
             /// <summary>Bricks the server's brick module has placed, waiting to be handed to the sim. Filled by
             /// <c>Callback_BricksPlaced</c> (any thread), drained by the pump.</summary>
             public readonly ConcurrentQueue<BrickData> BrickInputs = new();
+
+            /// <summary>Green pickups the server announced (anyone's), for the sim. See BotsModule.Greens.</summary>
+            public readonly ConcurrentQueue<GreenInput> GreenInputs = new();
 
             /// <summary>Bricks currently in the sim: the external ID each was given and the sim tick it expires
             /// at, so its ID → slot mapping can be released afterwards. Arena-thread owned.</summary>
@@ -4094,6 +4150,7 @@ namespace SS.Bots
             {
                 while (PositionInputs.TryDequeue(out _)) { }
                 while (BrickInputs.TryDequeue(out _)) { }
+                while (GreenInputs.TryDequeue(out _)) { }
                 while (FlagChanges.TryDequeue(out _)) { }
                 while (KillVerdicts.TryDequeue(out _)) { }
                 while (ShipChanges.TryDequeue(out _)) { }

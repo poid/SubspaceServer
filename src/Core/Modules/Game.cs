@@ -2608,6 +2608,21 @@ namespace SS.Core.Modules
                 return;
             }
 
+            ProcessGreen(player, in MemoryMarshal.AsRef<C2S_Green>(data));
+        }
+
+        void IGame.FakeGreen(Player player, short x, short y, Prize prize)
+        {
+            if (player is null)
+                return;
+
+            C2S_Green c2s = new(ServerTick.Now, x, y, (short)prize);
+            ProcessGreen(player, in c2s);
+        }
+
+        // A green pickup the player's client reports (C2S 0x07), or one IGame.FakeGreen makes for a fake player.
+        private void ProcessGreen(Player player, ref readonly C2S_Green c2s)
+        {
             if (player.Status != PlayerState.Playing)
                 return;
 
@@ -2617,8 +2632,6 @@ namespace SS.Core.Modules
 
             if (!arena.TryGetExtraData(_adKey, out ArenaData? ad))
                 return;
-
-            ref readonly C2S_Green c2s = ref MemoryMarshal.AsRef<C2S_Green>(data);
 
             // A green can only be on a map tile: [0..1023].
             if (c2s.X < 0 || c2s.X > 1023 || c2s.Y < 0 || c2s.Y > 1023)

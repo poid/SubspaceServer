@@ -190,6 +190,21 @@ namespace SS.Core.ComponentInterfaces
         void FakeDeath(Player killed, Player killer, short bounty);
 
         /// <summary>
+        /// Processes a green pickup exactly as if <paramref name="player"/> had sent a C2S green packet: the other players in
+        /// the arena are told who took which prize where (unless the arena keeps that prize personal), and
+        /// <see cref="GreenCallback"/> fires.
+        /// </summary>
+        /// <remarks>
+        /// Meant for a module that plays a fake player (an AI player) whose own client logic picked the green up and applied
+        /// the prize to its ship, as Continuum does. Nothing happens unless the player is playing in an arena.
+        /// </remarks>
+        /// <param name="player">The player that picked the green up.</param>
+        /// <param name="x">The green's tile x-coordinate.</param>
+        /// <param name="y">The green's tile y-coordinate.</param>
+        /// <param name="prize">The prize it gave (negative for a negative prize).</param>
+        void FakeGreen(Player player, short x, short y, Prize prize);
+
+        /// <summary>
         /// Gets the percentage of weapons that are being ignored for a given player.
         /// </summary>
         /// <param name="player">The player to get info about.</param>
