@@ -227,9 +227,11 @@ each item used and greens taken.
 
 `?spawnbot learned [<model>] [<profile>] [<ship>] [<freq>] [<name>]` makes a bot flown by a trained network
 (`QS.Bots/Brains/LearnedBrain.cs`). Networks are made by `Bots/QS.Bots.Learning` in the QS repository; put a run's
-`model.qsbot` into `conf/bots` under the name it is to go by. Two come with the zone, both for Warbirds under the
-svs-league settings: `duelist4.qsbot` for one on one and `team1.qsbot` for 2v2 to 4v4. With a single file there, the
-name can be left out. Files are read when the server or an arena starts, so `?killbots` and `?recyclearena` are enough
+`model.qsbot` into `conf/bots` under the name it is to go by. Three come with the zone, all for Warbirds under the
+svs-league settings: `duelist5.qsbot` and the older `duelist4.qsbot` for one on one, and `team1.qsbot` for 2v2 to 4v4.
+`duelist5` was trained with items (3 of each): it presses its own, where ships have any, and still fights as well without
+(it beats `duelist4` under the league settings 105-33, as ultra 178-41). Older networks use items by the scripted rules
+when their profile has them, as Hard does. With a single file there, the name can be left out. Files are read when the server or an arena starts, so `?killbots` and `?recyclearena` are enough
 to try a new one.
 
 - **It flies only what it was trained with.** The file says which ship and which ship and weapon settings that was. With
